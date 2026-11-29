@@ -70,7 +70,7 @@
 
 ## 下载与安装
 
-前往 [Releases](https://github.com/LFT135/SnapRes/releases) 下载 `SnapRes_0.1.1_x64-setup.exe`，双击安装（会请求管理员权限），安装完成后从开始菜单或托盘启动。
+前往 [Releases](https://github.com/LFT135/SnapRes/releases) 下载 `SnapRes_0.1.2_x64-setup.exe`，双击安装（会请求管理员权限），安装完成后从开始菜单或托盘启动。
 
 系统要求：
 
@@ -96,6 +96,10 @@ npm run tauri build   # 构建，产物在 src-tauri/target/release/bundle/nsis/
 - 全局快捷键被其他程序占用时只能报告失败，无法抢占。
 
 ## 更新日志
+
+### v0.1.2
+
+- 删除方案的确认框改为应用内居中弹窗，不再弹出带 `tauri.localhost` 标题栏的系统原生对话框。
 
 ### v0.1.1
 

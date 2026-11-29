@@ -44,6 +44,8 @@ const I18N = {
     namePlaceholder: "输入方案名称",
     unsaved: "有未保存的修改",
     confirmDelete: "确定删除该方案？",
+    deleteTitle: "删除方案",
+    deleteHint: "删除后不可恢复，该方案绑定的快捷键会一并移除。",
     bitsUnit: "bit",
     hzUnit: "Hz",
     needName: "请输入方案名称",
@@ -119,6 +121,8 @@ const I18N = {
     namePlaceholder: "Enter plan name",
     unsaved: "Unsaved changes",
     confirmDelete: "Delete this plan?",
+    deleteTitle: "Delete plan",
+    deleteHint: "This cannot be undone. Any shortcut bound to this plan will be removed.",
     bitsUnit: "bit",
     hzUnit: "Hz",
     needName: "Plan name is required",
@@ -704,8 +708,21 @@ function confirmNewPlan() {
   showDialog.value = false;
 }
 
-function deletePlan(id) {
-  if (!confirm(t.value.confirmDelete)) return;
+// ---------- 删除确认弹窗（应用内，替代原生 confirm） ----------
+const pendingDeleteId = ref(null);
+const pendingDeletePlan = computed(
+  () => plans.value.find((p) => p.id === pendingDeleteId.value) || null,
+);
+function askDeletePlan(id) {
+  pendingDeleteId.value = id;
+}
+function cancelDeletePlan() {
+  pendingDeleteId.value = null;
+}
+function confirmDeletePlan() {
+  const id = pendingDeleteId.value;
+  pendingDeleteId.value = null;
+  if (!id) return;
   plans.value = plans.value.filter((p) => p.id !== id);
   persistPlans();
   if (selectedId.value === id) selectedId.value = plans.value[0]?.id ?? null;
@@ -1009,7 +1026,7 @@ function planSubtitle(p) {
               </button>
               <button
                 class="btn ghost xs danger"
-                @click.stop="deletePlan(p.id)"
+                @click.stop="askDeletePlan(p.id)"
               >
                 {{ t.delete }}
               </button>
@@ -1264,7 +1281,7 @@ function planSubtitle(p) {
           </div>
 
           <div class="detail-actions">
-            <button class="btn ghost" @click="deletePlan(selected.id)">
+            <button class="btn ghost" @click="askDeletePlan(selected.id)">
               {{ t.delete }}
             </button>
             <span class="spacer"></span>
@@ -1392,6 +1409,48 @@ function planSubtitle(p) {
           </button>
           <button class="btn primary" @click="confirmNewPlan">
             {{ t.confirm }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 删除方案确认弹窗 -->
+    <div
+      class="modal-mask"
+      v-if="pendingDeleteId"
+      @click.self="cancelDeletePlan"
+    >
+      <div class="modal confirm-modal">
+        <div class="confirm-icon">
+          <svg
+            viewBox="0 0 24 24"
+            width="22"
+            height="22"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M3 6h18" />
+            <path d="M8 6V4h8v2" />
+            <path d="M19 6l-1 14H6L5 6" />
+            <path d="M10 11v6" />
+            <path d="M14 11v6" />
+          </svg>
+        </div>
+        <h3>{{ t.deleteTitle }}</h3>
+        <p class="modal-text">{{ t.confirmDelete }}</p>
+        <p class="confirm-target" v-if="pendingDeletePlan">
+          {{ pendingDeletePlan.name }}
+        </p>
+        <p class="modal-hint">{{ t.deleteHint }}</p>
+        <div class="modal-actions confirm-actions">
+          <button class="btn ghost" @click="cancelDeletePlan">
+            {{ t.cancel }}
+          </button>
+          <button class="btn danger-fill" @click="confirmDeletePlan">
+            {{ t.delete }}
           </button>
         </div>
       </div>
@@ -1960,6 +2019,14 @@ select.input {
 .btn.danger {
   color: var(--danger);
 }
+.btn.danger-fill {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+.btn.danger-fill:hover {
+  filter: brightness(1.08);
+}
 .btn.sm {
   padding: 5px 12px;
   font-size: 13px;
@@ -2009,6 +2076,42 @@ select.input {
 }
 .close-modal {
   width: 420px;
+}
+.confirm-modal {
+  width: 380px;
+  text-align: center;
+  gap: 10px;
+}
+.confirm-icon {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(196, 43, 28, 0.12);
+  color: var(--danger);
+  margin: 2px auto 4px;
+}
+.confirm-target {
+  font-weight: 600;
+  font-size: 14px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.confirm-actions {
+  width: 100%;
+  justify-content: center;
+  margin-top: 6px;
+}
+.confirm-actions .btn {
+  min-width: 104px;
+}
+.confirm-modal .modal-text,
+.confirm-modal .modal-hint {
+  margin-top: 0;
 }
 .modal-text {
   font-size: 13px;
