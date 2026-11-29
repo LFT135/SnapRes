@@ -219,15 +219,78 @@ async function toggleAutostart(v) {
 
 // ---------- 显示器 ----------
 const monitors = ref([]);
-async function refreshMonitors() {
-  try {
-    monitors.value = await invoke("list_monitors");
-  } catch (e) {
-    console.error(e);
+/**
+ * 枚举显示器。开机自启时显示子系统可能还没就绪，允许带重试地等待。
+ */
+async function refreshMonitors(attempts = 1) {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      monitors.value = await invoke("list_monitors");
+    } catch (e) {
+      console.error(e);
+    }
+    if (monitors.value.length) return;
+    if (i < attempts - 1) await new Promise((r) => setTimeout(r, 700));
   }
 }
 const monitorOf = (sourceName) =>
   monitors.value.find((m) => m.source_name === sourceName);
+const monitorById = (id) =>
+  id
+    ? monitors.value.find((m) => m.device_path && m.device_path === id)
+    : undefined;
+
+/**
+ * 解析方案对应的显示器。
+ * GDI 设备名 `\\.\DISPLAYn` 在重启后可能互换，因此优先用稳定的设备路径匹配，
+ * 其次退回 GDI 名 / 型号名。只有旧数据（还没记录设备路径）才在仅有一台显示器时兜底，
+ * 避免把外接屏的方案误套到笔记本内屏上。
+ */
+function resolveMonitor(plan) {
+  if (!plan) return null;
+  const list = monitors.value;
+  if (!list.length) return null;
+  const byId = monitorById(plan.monitorId);
+  if (byId) return byId;
+  const byName = list.find((m) => m.source_name === plan.sourceName);
+  if (byName) return byName;
+  // 同型号显示器可能不止一台，只有唯一命中时才按名称匹配
+  if (plan.monitorName) {
+    const same = list.filter((m) => m.friendly_name === plan.monitorName);
+    if (same.length === 1) return same[0];
+  }
+  if (!plan.monitorId && list.length === 1) {
+    const only = list[0];
+    const supported = (only.modes || []).some(
+      (m) => m.width === plan.width && m.height === plan.height,
+    );
+    if (supported) return only;
+  }
+  return null;
+}
+
+/** 显示器列表变化后，把方案里过期的 GDI 名刷新为当前值 */
+function migratePlanMonitors() {
+  if (!monitors.value.length) return;
+  let changed = false;
+  for (const p of plans.value) {
+    const mon = resolveMonitor(p);
+    if (!mon) continue;
+    if (p.sourceName !== mon.source_name) {
+      p.sourceName = mon.source_name;
+      changed = true;
+    }
+    if (p.monitorId !== (mon.device_path || "")) {
+      p.monitorId = mon.device_path || "";
+      changed = true;
+    }
+    if (p.monitorName !== (mon.friendly_name || "")) {
+      p.monitorName = mon.friendly_name || "";
+      changed = true;
+    }
+  }
+  if (changed) persistPlans();
+}
 
 // ---------- 分辨率 / 刷新率列表（拆分两个下拉） ----------
 // 常用分辨率置顶，其余按像素面积升序
@@ -289,7 +352,11 @@ function preferredRefresh(sourceName, res) {
 
 // ---------- 方案（localStorage 持久化 + 后端托管快捷键/托盘菜单） ----------
 const plans = ref(JSON.parse(localStorage.getItem("plans") || "[]"));
-for (const p of plans.value) if (p.shortcut === undefined) p.shortcut = "";
+for (const p of plans.value) {
+  if (p.shortcut === undefined) p.shortcut = "";
+  if (typeof p.monitorId !== "string") p.monitorId = "";
+  if (typeof p.monitorName !== "string") p.monitorName = "";
+}
 function persistPlans() {
   localStorage.setItem("plans", JSON.stringify(plans.value));
 }
@@ -299,10 +366,11 @@ const cycleShortcut = ref(
 watch(cycleShortcut, (v) => localStorage.setItem("cycleShortcut", v || ""));
 
 function planPayload(p) {
+  const mon = resolveMonitor(p);
   return {
     id: p.id,
     name: p.name,
-    source_name: p.sourceName,
+    source_name: mon ? mon.source_name : p.sourceName,
     width: p.width,
     height: p.height,
     refresh: p.refresh || 0,
@@ -419,8 +487,9 @@ let savedSnap = "";
 
 function loadDetail(plan) {
   if (!plan) return;
+  const mon = resolveMonitor(plan) || monitorOf(plan.sourceName);
   detail.name = plan.name;
-  detail.sourceName = plan.sourceName;
+  detail.sourceName = mon ? mon.source_name : plan.sourceName;
   detail.res = `${plan.width}x${plan.height}`;
   detail.refresh = plan.refresh;
   detail.hdr = !!plan.hdr;
@@ -442,7 +511,10 @@ function loadDetail(plan) {
 }
 watch(selected, (p) => loadDetail(p), { immediate: true });
 watch(monitors, () => {
-  if (selected.value) loadDetail(selected.value);
+  migratePlanMonitors();
+  if (!selected.value) return;
+  // 有未保存修改时不要覆盖用户正在编辑的内容，除非当前显示器已失效
+  if (!dirty.value || !monitorOf(detail.sourceName)) loadDetail(selected.value);
 });
 
 function onMonitorChange() {
@@ -495,9 +567,20 @@ function saveDetail() {
     toast(t.value.needName);
     return;
   }
-  const [w, h] = detail.res.split("x").map(Number);
+  const mon = monitorOf(detail.sourceName);
+  if (!mon) {
+    toast(t.value.notFound);
+    return;
+  }
+  const [w, h] = (detail.res || "").split("x").map(Number);
+  if (!w || !h) {
+    toast(t.value.notFound);
+    return;
+  }
   p.name = detail.name.trim();
-  p.sourceName = detail.sourceName;
+  p.sourceName = mon.source_name;
+  p.monitorId = mon.device_path || "";
+  p.monitorName = mon.friendly_name || "";
   p.width = w;
   p.height = h;
   p.refresh = detail.refresh;
@@ -512,21 +595,25 @@ function saveDetail() {
 
 async function applyPlan(plan) {
   if (!plan) return;
-  const mon = monitorOf(plan.sourceName);
+  let mon = resolveMonitor(plan);
+  if (!mon) {
+    // 刚开机或显示器热插拔时可能还没枚举到，重新枚举后再试一次
+    await refreshMonitors(3);
+    mon = resolveMonitor(plan);
+  }
   if (!mon) {
     toast(t.value.notFound);
-    await refreshMonitors();
     return;
   }
   try {
     await invoke("apply_mode", {
-      sourceName: plan.sourceName,
+      sourceName: mon.source_name,
       width: plan.width,
       height: plan.height,
       refresh: plan.refresh || 0,
     });
     await invoke("set_hdr", {
-      sourceName: plan.sourceName,
+      sourceName: mon.source_name,
       enable: !!plan.hdr,
     }).catch(() => {});
     await refreshMonitors();
@@ -592,11 +679,18 @@ function confirmNewPlan() {
     return;
   }
   if (!dlg.res) return;
+  const mon = monitorOf(dlg.sourceName);
+  if (!mon) {
+    toast(t.value.notFound);
+    return;
+  }
   const [w, h] = dlg.res.split("x").map(Number);
   const plan = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     name: dlg.name.trim(),
-    sourceName: dlg.sourceName,
+    sourceName: mon.source_name,
+    monitorId: mon.device_path || "",
+    monitorName: mon.friendly_name || "",
     width: w,
     height: h,
     refresh: dlg.refresh,
@@ -776,11 +870,26 @@ function toast(msg) {
 }
 
 const unlisteners = [];
+let monitorPollTimer = null;
 onMounted(async () => {
   applyTheme();
   autostart.value = await isEnabled().catch(() => false);
-  await refreshMonitors();
+  await refreshMonitors(8);
+  migratePlanMonitors();
   await scheduleSyncNow();
+  // 开机阶段显示子系统可能延迟就绪：列表为空时持续重试，直到枚举成功
+  monitorPollTimer = setInterval(() => {
+    if (!monitors.value.length) refreshMonitors();
+  }, 4000);
+  try {
+    unlisteners.push(
+      await appWindow.onFocusChanged(({ payload }) => {
+        if (payload) refreshMonitors();
+      }),
+    );
+  } catch (e) {
+    console.error("注册窗口焦点监听失败", e);
+  }
   try {
     unlisteners.push(await appWindow.onCloseRequested(onCloseRequested));
   } catch (e) {
@@ -808,11 +917,12 @@ async function scheduleSyncNow() {
 }
 onUnmounted(() => {
   unlisteners.forEach((f) => f?.());
+  clearInterval(monitorPollTimer);
   stopCapture();
 });
 
 function planSubtitle(p) {
-  const mon = monitorOf(p.sourceName);
+  const mon = resolveMonitor(p);
   return `${p.width}x${p.height} @ ${p.refresh}${t.value.hzUnit}${mon ? " · " + mon.friendly_name : ""}`;
 }
 </script>

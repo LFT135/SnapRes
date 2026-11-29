@@ -15,6 +15,8 @@ pub struct Mode {
 pub struct MonitorInfo {
     pub source_name: String,
     pub friendly_name: String,
+    /// 显示器的 PnP 设备路径（重启后保持稳定），用于跨重启定位同一台显示器
+    pub device_path: String,
     pub current: Mode,
     pub modes: Vec<Mode>,
     pub hdr_supported: bool,
@@ -76,6 +78,7 @@ mod win {
     pub struct ActivePath {
         pub source_name: String,
         pub friendly: String,
+        pub device_path: String,
         pub adapter_id: LUID,
         pub target_id: u32,
     }
@@ -137,15 +140,18 @@ mod win {
                     id: path.targetInfo.id,
                 };
                 let mut friendly = source_name.clone();
+                let mut device_path = String::new();
                 if DisplayConfigGetDeviceInfo(&mut tgt.header) == 0 {
                     let f = u16_arr_to_string(&tgt.monitorFriendlyDeviceName);
                     if !f.is_empty() {
                         friendly = f;
                     }
+                    device_path = u16_arr_to_string(&tgt.monitorDevicePath);
                 }
                 out.push(ActivePath {
                     source_name,
                     friendly,
+                    device_path,
                     adapter_id: path.targetInfo.adapterId,
                     target_id: path.targetInfo.id,
                 });
@@ -248,6 +254,7 @@ mod win {
                 MonitorInfo {
                     source_name: p.source_name,
                     friendly_name: p.friendly,
+                    device_path: p.device_path,
                     current: cur,
                     modes,
                     hdr_supported: supported,
