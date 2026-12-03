@@ -70,7 +70,7 @@
 
 ## 下载与安装
 
-前往 [Releases](https://github.com/LFT135/SnapRes/releases) 下载 `SnapRes_0.1.2_x64-setup.exe`，双击安装（会请求管理员权限），安装完成后从开始菜单或托盘启动。
+前往 [Releases](https://github.com/LFT135/SnapRes/releases) 下载 `SnapRes_0.1.3_x64-setup.exe`，双击安装（会请求管理员权限），安装完成后从开始菜单或托盘启动。
 
 系统要求：
 
@@ -96,6 +96,11 @@ npm run tauri build   # 构建，产物在 src-tauri/target/release/bundle/nsis/
 - 全局快捷键被其他程序占用时只能报告失败，无法抢占。
 
 ## 更新日志
+
+### v0.1.3
+
+- 新增单实例约束：程序已在运行时，再次点击快捷方式 / 开始菜单 / 托盘图标，只会把已有窗口唤到前台，不再多开一个进程、也不会重复出现托盘图标。
+- 开机自启（`--hidden`）被重复拉起时保持静默，不弹出窗口。
 
 ### v0.1.2
 
