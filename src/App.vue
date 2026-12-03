@@ -122,7 +122,8 @@ const I18N = {
     unsaved: "Unsaved changes",
     confirmDelete: "Delete this plan?",
     deleteTitle: "Delete plan",
-    deleteHint: "This cannot be undone. Any shortcut bound to this plan will be removed.",
+    deleteHint:
+      "This cannot be undone. Any shortcut bound to this plan will be removed.",
     bitsUnit: "bit",
     hzUnit: "Hz",
     needName: "Plan name is required",
@@ -411,9 +412,11 @@ function selectPlan(p) {
 }
 
 // ---------- 关闭行为（退出 / 隐藏到托盘） ----------
-const closePrompt = ref(localStorage.getItem("closePrompt") !== "0");
+// 换用新的存储键：旧版本里“记住我的选择”会把 closePrompt 写成 0，
+// 导致之后点 X 都直接隐藏到托盘、无法退出；换键后默认恢复为“关闭时询问”。
+const closePrompt = ref(localStorage.getItem("closePromptV2") !== "0");
 const closeAction = ref(localStorage.getItem("closeAction") || "tray");
-watch(closePrompt, (v) => localStorage.setItem("closePrompt", v ? "1" : "0"));
+watch(closePrompt, (v) => localStorage.setItem("closePromptV2", v ? "1" : "0"));
 watch(closeAction, (v) => localStorage.setItem("closeAction", v));
 
 const showCloseDialog = ref(false);
@@ -889,6 +892,11 @@ function toast(msg) {
 const unlisteners = [];
 let monitorPollTimer = null;
 onMounted(async () => {
+  try {
+    unlisteners.push(await appWindow.onCloseRequested(onCloseRequested));
+  } catch (e) {
+    console.error("注册关闭拦截失败", e);
+  }
   applyTheme();
   autostart.value = await isEnabled().catch(() => false);
   await refreshMonitors(8);
@@ -906,11 +914,6 @@ onMounted(async () => {
     );
   } catch (e) {
     console.error("注册窗口焦点监听失败", e);
-  }
-  try {
-    unlisteners.push(await appWindow.onCloseRequested(onCloseRequested));
-  } catch (e) {
-    console.error("注册关闭拦截失败", e);
   }
   unlisteners.push(
     await listen("plan-applied", async (ev) => {

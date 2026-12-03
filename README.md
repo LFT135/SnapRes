@@ -64,13 +64,13 @@
 
 - **前端**：Vue 3 `<script setup>` + Vite，单文件组件，无 UI 框架依赖。
 - **后端**：Rust + Tauri 2，直接调用 `windows` crate 的 Win32 API（`QueryDisplayConfig`、`EnumDisplaySettingsW`、`ChangeDisplaySettingsExW`、`DisplayConfigSetDeviceInfo`），无第三方驱动。
-- **插件**：`tauri-plugin-global-shortcut`（全局热键）、`tauri-plugin-autostart`（开机自启）、`tauri-plugin-opener`。
+- **插件**：`tauri-plugin-global-shortcut`（全局热键）、`tauri-plugin-autostart`（开机自启）、`tauri-plugin-opener`、`tauri-plugin-single-instance`（单实例唤醒）。
 - **数据流**：前端把方案列表和循环快捷键同步给 Rust（`sync_plans`），Rust 负责注册全局热键并重建托盘菜单；热键/托盘触发后由 Rust 直接切换，再通过事件把结果推回前端。
 - **安装包**：NSIS，per-machine 安装到 `Program Files`，安装器启动即请求 UAC；仅支持 Windows（依赖 WebView2）。
 
 ## 下载与安装
 
-前往 [Releases](https://github.com/LFT135/SnapRes/releases) 下载 `SnapRes_0.1.3_x64-setup.exe`，双击安装（会请求管理员权限），安装完成后从开始菜单或托盘启动。
+前往 [Releases](https://github.com/LFT135/SnapRes/releases) 下载 `SnapRes_0.1.4_x64-setup.exe`，双击安装（会请求管理员权限），安装完成后从开始菜单或托盘启动。
 
 系统要求：
 
@@ -96,6 +96,11 @@ npm run tauri build   # 构建，产物在 src-tauri/target/release/bundle/nsis/
 - 全局快捷键被其他程序占用时只能报告失败，无法抢占。
 
 ## 更新日志
+
+### v0.1.4
+
+- 修复程序已在托盘后台运行时，再次从桌面快捷方式启动后窗口关闭按钮无响应的问题：使用 Tauri 单实例插件唤醒已有窗口，避免直接操作其他进程窗口导致窗口状态不同步。
+- 保留开机自启 `--hidden` 参数的静默行为，并在异步初始化开始前注册窗口关闭拦截。
 
 ### v0.1.3
 

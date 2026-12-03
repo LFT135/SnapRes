@@ -396,6 +396,21 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 const DEFAULT_CYCLE_SHORTCUT: &str = "Ctrl+Alt+R";
 const TRAY_ID: &str = "main";
 
+fn show_main_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if let Err(e) = window.unminimize() {
+        eprintln!("恢复主窗口失败: {e}");
+    }
+    if let Err(e) = window.show() {
+        eprintln!("显示主窗口失败: {e}");
+    }
+    if let Err(e) = window.set_focus() {
+        eprintln!("聚焦主窗口失败: {e}");
+    }
+}
+
 /// 开机自启时附加的启动参数：带上它表示"静默启动"，只显示托盘图标。
 /// 该常量同时用于注册自启项和解析命令行，两边必须一致。
 const HIDDEN_FLAG: &str = "--hidden";
@@ -591,134 +606,21 @@ async fn sync_plans(plans: Vec<Plan>, cycle_shortcut: String, app: AppHandle) ->
     Ok(())
 }
 
-// ---- 单实例：第二次启动时唤出已有窗口 ----
-
-#[cfg(windows)]
-mod single_instance {
-    use windows::core::{BOOL, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WIN32_ERROR,
-    };
-    use windows::Win32::System::Threading::{
-        CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, SetForegroundWindow,
-        ShowWindow, SW_RESTORE,
-    };
-
-    /// 同一登录会话内唯一的互斥体名
-    const MUTEX_NAME: &str = "Local\\com.mintlatte.fast.single-instance";
-
-    struct SearchCtx {
-        exe: String,
-        self_pid: u32,
-        found: HWND,
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    unsafe fn process_image_path(pid: u32) -> Option<String> {
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-        let mut buf = [0u16; 1024];
-        let mut size = buf.len() as u32;
-        let ok = unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &mut size,
-            )
-        }
-        .is_ok();
-        let _ = unsafe { CloseHandle(handle) };
-        if ok && size > 0 {
-            Some(String::from_utf16_lossy(&buf[..size as usize]))
-        } else {
-            None
-        }
-    }
-
-    /// 找到同程序、带标题的顶层窗口（主窗口即使隐藏也能被枚举到）
-    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = unsafe { &mut *(lparam.0 as *mut SearchCtx) };
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid == 0 || pid == ctx.self_pid {
-            return BOOL(1);
-        }
-        let same_exe = unsafe { process_image_path(pid) }
-            .map(|p| p.eq_ignore_ascii_case(&ctx.exe))
-            .unwrap_or(false);
-        if same_exe && unsafe { GetWindowTextLengthW(hwnd) } > 0 {
-            ctx.found = hwnd;
-            return BOOL(0); // 停止枚举
-        }
-        BOOL(1)
-    }
-
-    unsafe fn focus_existing() {
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        let mut ctx = SearchCtx {
-            exe: exe.to_string_lossy().into_owned(),
-            self_pid: std::process::id(),
-            found: HWND::default(),
-        };
-        let _ = unsafe {
-            EnumWindows(
-                Some(enum_windows_proc),
-                LPARAM(&mut ctx as *mut SearchCtx as isize),
-            )
-        };
-        if !ctx.found.0.is_null() {
-            let _ = unsafe { ShowWindow(ctx.found, SW_RESTORE) };
-            let _ = unsafe { SetForegroundWindow(ctx.found) };
-        }
-    }
-
-    /// 已有实例在运行时返回 true（并尽量把它唤到前台），调用方应直接退出。
-    /// `silent` 为 true 时只退出不弹窗，用于开机自启被重复拉起的情况。
-    pub fn activate_existing_instance(silent: bool) -> bool {
-        let name = wide(MUTEX_NAME);
-        unsafe {
-            // CreateMutexW 成功创建新互斥体时不会清零 LastError，
-            // 必须先手动清零，否则可能把残留的 183 误判为“已有实例”。
-            let _ = SetLastError(WIN32_ERROR(0));
-            match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
-                Ok(handle) => {
-                    if GetLastError() == ERROR_ALREADY_EXISTS {
-                        if !silent {
-                            focus_existing();
-                        }
-                        return true;
-                    }
-                    // 句柄故意不关闭：互斥体随进程结束自动释放
-                    let _ = handle;
-                    false
-                }
-                // 创建失败时不阻止程序启动
-                Err(_) => false,
-            }
-        }
-    }
-}
-
 // ---- 应用构建 ----
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // 单实例：再次启动只会唤出已有窗口，不会多开一个托盘图标
-    #[cfg(windows)]
-    if single_instance::activate_existing_instance(started_hidden()) {
-        return;
-    }
-
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(
+            |app, args, _cwd| {
+                if args.iter().any(|arg| {
+                    arg.eq_ignore_ascii_case(HIDDEN_FLAG) || arg.eq_ignore_ascii_case("/hidden")
+                }) {
+                    return;
+                }
+                show_main_window(app);
+            },
+        ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -744,11 +646,7 @@ pub fn run() {
                     .on_menu_event(|app, event| {
                         let id = event.id.as_ref().to_string();
                         if id == "show" {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.unminimize();
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
+                            show_main_window(app);
                         } else if id == "quit" {
                             app.exit(0);
                         } else if let Some(plan_id) = id.strip_prefix("plan:") {
@@ -767,11 +665,7 @@ pub fn run() {
                         } = event
                         {
                             let app = tray.app_handle();
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.unminimize();
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
+                            show_main_window(&app);
                         }
                     })
                     .build(app)?;
