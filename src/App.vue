@@ -21,6 +21,14 @@ const I18N = {
     newPlan: "新建方案",
     noPlans: "还没有方案，点击右上角新建",
     monitor: "显示器",
+    renameMonitor: "重命名",
+    monitorNameTitle: "自定义显示器名称",
+    monitorNamePlaceholder: "输入显示器名称，留空则恢复默认",
+    monitorNameHint: "仅用于 SnapRes 界面展示，不会修改显示器硬件名称。",
+    monitorsInPlan: "方案中的显示器",
+    addMonitor: "添加显示器",
+    removeMonitor: "移除此显示器",
+    noPlanDisplays: "至少添加一台显示器",
     resolution: "分辨率",
     refresh: "刷新率",
     hdr: "HDR",
@@ -32,7 +40,11 @@ const I18N = {
     apply: "应用",
     saved: "已保存",
     applied: "已应用",
+    appliedTo: "已成功应用至 {names}",
+    partialApply: "；以下显示器应用失败：{names}",
     delete: "删除",
+    moveUp: "上移",
+    moveDown: "下移",
     editPlan: "编辑",
     detailEmpty: "点击左侧方案进行查看与编辑",
     hdrOn: "开",
@@ -48,6 +60,10 @@ const I18N = {
     deleteHint: "删除后不可恢复，该方案绑定的快捷键会一并移除。",
     bitsUnit: "bit",
     hzUnit: "Hz",
+    connectedMonitors: "已连接 {count} 台显示器",
+    displayNumber: "显示器 {index}",
+    noMonitors: "未检测到已连接的显示器",
+    disconnectedMonitor: "已断开",
     needName: "请输入方案名称",
     notFound: "所选显示器已断开",
     shortcut: "快捷键",
@@ -98,6 +114,14 @@ const I18N = {
     newPlan: "New Plan",
     noPlans: "No plans yet. Click New Plan.",
     monitor: "Monitor",
+    renameMonitor: "Rename",
+    monitorNameTitle: "Custom display name",
+    monitorNamePlaceholder: "Enter a display name; leave blank to reset",
+    monitorNameHint: "Shown only in SnapRes; the monitor's hardware name is unchanged.",
+    monitorsInPlan: "Displays in this plan",
+    addMonitor: "Add display",
+    removeMonitor: "Remove display",
+    noPlanDisplays: "Add at least one display",
     resolution: "Resolution",
     refresh: "Refresh",
     hdr: "HDR",
@@ -109,7 +133,11 @@ const I18N = {
     apply: "Apply",
     saved: "Saved",
     applied: "Applied",
+    appliedTo: "Successfully applied to {names}",
+    partialApply: "; these displays could not be applied: {names}",
     delete: "Delete",
+    moveUp: "Move up",
+    moveDown: "Move down",
     editPlan: "Edit",
     detailEmpty: "Select a plan on the left to view & edit",
     hdrOn: "On",
@@ -126,6 +154,10 @@ const I18N = {
       "This cannot be undone. Any shortcut bound to this plan will be removed.",
     bitsUnit: "bit",
     hzUnit: "Hz",
+    connectedMonitors: "{count} monitor(s) connected",
+    displayNumber: "Display {index}",
+    noMonitors: "No connected displays detected",
+    disconnectedMonitor: "Disconnected",
     needName: "Plan name is required",
     notFound: "Selected monitor is disconnected",
     shortcut: "Shortcut",
@@ -224,74 +256,260 @@ async function toggleAutostart(v) {
 
 // ---------- 显示器 ----------
 const monitors = ref([]);
+const monitorNames = ref(
+  JSON.parse(localStorage.getItem("monitorNamesV1") || "{}"),
+);
+watch(
+  monitorNames,
+  (names) => localStorage.setItem("monitorNamesV1", JSON.stringify(names)),
+  { deep: true },
+);
+let monitorRefreshPromise = null;
 /**
  * 枚举显示器。开机自启时显示子系统可能还没就绪，允许带重试地等待。
  */
 async function refreshMonitors(attempts = 1) {
-  for (let i = 0; i < attempts; i++) {
-    try {
-      monitors.value = await invoke("list_monitors");
-    } catch (e) {
-      console.error(e);
+  if (monitorRefreshPromise) return monitorRefreshPromise;
+  monitorRefreshPromise = (async () => {
+    for (let i = 0; i < attempts; i++) {
+      try {
+        const next = await invoke("list_monitors");
+        if (JSON.stringify(monitors.value) !== JSON.stringify(next)) {
+          monitors.value = next;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+      if (monitors.value.length) return monitors.value;
+      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 700));
     }
-    if (monitors.value.length) return;
-    if (i < attempts - 1) await new Promise((r) => setTimeout(r, 700));
+    return monitors.value;
+  })();
+  try {
+    return await monitorRefreshPromise;
+  } finally {
+    monitorRefreshPromise = null;
   }
 }
 const monitorOf = (sourceName) =>
   monitors.value.find((m) => m.source_name === sourceName);
+const monitorIdentity = (monitor) =>
+  monitor?.device_path || monitor?.source_name || "";
 const monitorById = (id) =>
   id
-    ? monitors.value.find((m) => m.device_path && m.device_path === id)
+    ? monitors.value.find((m) => monitorIdentity(m) === id)
     : undefined;
+const connectedMonitorSummary = computed(() =>
+  t.value.connectedMonitors.replace("{count}", String(monitors.value.length)),
+);
+function monitorOptionLabel(monitor, index) {
+  const foundIndex = monitors.value.indexOf(monitor);
+  const number = t.value.displayNumber.replace(
+    "{index}",
+    String((foundIndex >= 0 ? foundIndex : index) + 1),
+  );
+  const hardwareName = monitor.friendly_name || monitor.source_name;
+  const customName = monitorNames.value[monitorIdentity(monitor)]?.trim();
+  const name = customName || hardwareName;
+  const source =
+    customName
+      ? ` · ${hardwareName}`
+      : name === monitor.source_name
+        ? ""
+        : ` (${monitor.source_name})`;
+  return `${number} · ${name}${source}`;
+}
 
-/**
- * 解析方案对应的显示器。
- * GDI 设备名 `\\.\DISPLAYn` 在重启后可能互换，因此优先用稳定的设备路径匹配，
- * 其次退回 GDI 名 / 型号名。只有旧数据（还没记录设备路径）才在仅有一台显示器时兜底，
- * 避免把外接屏的方案误套到笔记本内屏上。
- */
-function resolveMonitor(plan) {
-  if (!plan) return null;
-  const list = monitors.value;
-  if (!list.length) return null;
-  const byId = monitorById(plan.monitorId);
+const showMonitorRenameDialog = ref(false);
+const renameMonitorId = ref("");
+const renameMonitorValue = ref("");
+
+function openMonitorRename(config) {
+  const monitor = resolveMonitor(config);
+  if (!monitor) return;
+  renameMonitorId.value = monitorIdentity(monitor);
+  renameMonitorValue.value =
+    monitorNames.value[renameMonitorId.value] || "";
+  showMonitorRenameDialog.value = true;
+}
+
+function saveMonitorName() {
+  const id = renameMonitorId.value;
+  const name = renameMonitorValue.value.trim();
+  const updated = { ...monitorNames.value };
+  if (name) updated[id] = name;
+  else delete updated[id];
+  monitorNames.value = updated;
+  showMonitorRenameDialog.value = false;
+}
+
+function resolveMonitor(config) {
+  if (!config) return null;
+  const byId = monitorById(config.monitorId);
   if (byId) return byId;
-  const byName = list.find((m) => m.source_name === plan.sourceName);
-  if (byName) return byName;
-  // 同型号显示器可能不止一台，只有唯一命中时才按名称匹配
-  if (plan.monitorName) {
-    const same = list.filter((m) => m.friendly_name === plan.monitorName);
-    if (same.length === 1) return same[0];
-  }
-  if (!plan.monitorId && list.length === 1) {
-    const only = list[0];
-    const supported = (only.modes || []).some(
-      (m) => m.width === plan.width && m.height === plan.height,
+  if (!config.monitorId) {
+    const sameSource = monitors.value.filter(
+      (m) => m.source_name === config.sourceName,
     );
-    if (supported) return only;
+    if (sameSource.length === 1) return sameSource[0];
+    if (config.monitorName) {
+      const sameName = monitors.value.filter(
+        (m) => m.friendly_name === config.monitorName,
+      );
+      if (sameName.length === 1) return sameName[0];
+    }
   }
   return null;
 }
 
-/** 显示器列表变化后，把方案里过期的 GDI 名刷新为当前值 */
+function displayConfigForMonitor(monitor) {
+  return {
+    monitorId: monitorIdentity(monitor),
+    monitorName: monitor.friendly_name || "",
+    sourceName: monitor.source_name,
+    width: monitor.current.width,
+    height: monitor.current.height,
+    refresh: monitor.current.refresh,
+    hdr: monitor.hdr_enabled,
+    bits: monitor.current.bits_per_pixel,
+  };
+}
+
+function normalizePlan(plan) {
+  if (!Array.isArray(plan.displays) || plan.displays.length === 0) {
+    if (plan.sourceName) {
+      plan.displays = [{
+        monitorId: plan.monitorId || "",
+        monitorName: plan.monitorName || "",
+        sourceName: plan.sourceName,
+        width: plan.width || 0,
+        height: plan.height || 0,
+        refresh: plan.refresh || 0,
+        hdr: !!plan.hdr,
+        bits: plan.bits || 0,
+      }];
+    } else {
+      plan.displays = [];
+    }
+  }
+  for (const display of plan.displays) {
+    if (typeof display.monitorId !== "string") display.monitorId = "";
+    if (typeof display.monitorName !== "string") display.monitorName = "";
+    if (typeof display.sourceName !== "string") display.sourceName = "";
+    if (typeof display.hdr !== "boolean") display.hdr = false;
+    if (typeof display.bits !== "number") display.bits = 0;
+  }
+  if (plan.shortcut === undefined) plan.shortcut = "";
+}
+
+function availableMonitors(configs) {
+  const assigned = new Set(configs.map((config) => config.monitorId).filter(Boolean));
+  return monitors.value.filter(
+    (monitor) => !assigned.has(monitorIdentity(monitor)),
+  );
+}
+
+function monitorOptionsForConfig(config, configs) {
+  const assignedElsewhere = new Set(
+    configs
+      .filter((other) => other !== config)
+      .map((other) => other.monitorId)
+      .filter(Boolean),
+  );
+  return monitors.value.filter(
+    (monitor) =>
+      !assignedElsewhere.has(monitorIdentity(monitor)) ||
+      monitorIdentity(monitor) === config.monitorId,
+  );
+}
+
+function addMonitorConfig(configs, monitorId) {
+  const monitor = monitorById(monitorId);
+  if (!monitor || configs.some((config) => config.monitorId === monitorId)) {
+    return;
+  }
+  configs.push(displayConfigForMonitor(monitor));
+}
+
+function addMonitorFromSelect(configs, event) {
+  addMonitorConfig(configs, event.target.value);
+  event.target.value = "";
+}
+
+function removeMonitorConfig(configs, config) {
+  const index = configs.indexOf(config);
+  if (index >= 0) configs.splice(index, 1);
+}
+
+function displayConfigName(config) {
+  const monitor = resolveMonitor(config);
+  if (monitor) {
+    return monitorOptionLabel(monitor, monitors.value.indexOf(monitor));
+  }
+  const name =
+    monitorNames.value[config.monitorId]?.trim() ||
+    config.monitorName ||
+    config.sourceName;
+  return `${name} · ${t.value.disconnectedMonitor}`;
+}
+
+function displayCurrentResolution(config) {
+  const monitor = resolveMonitor(config);
+  return monitor
+    ? `${monitor.current.width}x${monitor.current.height}`
+    : "";
+}
+
+function onConfigMonitorChange(config) {
+  const monitor = monitorById(config.monitorId);
+  if (!monitor) return;
+  Object.assign(config, displayConfigForMonitor(monitor));
+}
+
+function onConfigResolutionChange(config) {
+  const list = refreshes(config.sourceName, `${config.width}x${config.height}`);
+  if (!list.includes(config.refresh)) {
+    config.refresh = preferredRefresh(
+      config.sourceName,
+      `${config.width}x${config.height}`,
+    );
+  }
+  config.bits = bitsOf(
+    config.sourceName,
+    `${config.width}x${config.height}`,
+    config.refresh,
+  );
+}
+
+function setConfigResolution(config, value) {
+  const [width, height] = value.split("x").map(Number);
+  config.width = width || 0;
+  config.height = height || 0;
+  onConfigResolutionChange(config);
+}
+
+function onConfigRefreshChange(config) {
+  config.bits = bitsOf(
+    config.sourceName,
+    `${config.width}x${config.height}`,
+    config.refresh,
+  );
+}
+
+/** 把已保存方案中的设备标识更新为当前枚举到的稳定设备路径和 GDI 名。 */
 function migratePlanMonitors() {
-  if (!monitors.value.length) return;
   let changed = false;
-  for (const p of plans.value) {
-    const mon = resolveMonitor(p);
-    if (!mon) continue;
-    if (p.sourceName !== mon.source_name) {
-      p.sourceName = mon.source_name;
-      changed = true;
-    }
-    if (p.monitorId !== (mon.device_path || "")) {
-      p.monitorId = mon.device_path || "";
-      changed = true;
-    }
-    if (p.monitorName !== (mon.friendly_name || "")) {
-      p.monitorName = mon.friendly_name || "";
-      changed = true;
+  for (const plan of plans.value) {
+    for (const config of plan.displays) {
+      const monitor = resolveMonitor(config);
+      if (!monitor) continue;
+      const next = displayConfigForMonitor(monitor);
+      for (const key of ["monitorId", "monitorName", "sourceName"]) {
+        if (config[key] !== next[key]) {
+          config[key] = next[key];
+          changed = true;
+        }
+      }
     }
   }
   if (changed) persistPlans();
@@ -357,11 +575,7 @@ function preferredRefresh(sourceName, res) {
 
 // ---------- 方案（localStorage 持久化 + 后端托管快捷键/托盘菜单） ----------
 const plans = ref(JSON.parse(localStorage.getItem("plans") || "[]"));
-for (const p of plans.value) {
-  if (p.shortcut === undefined) p.shortcut = "";
-  if (typeof p.monitorId !== "string") p.monitorId = "";
-  if (typeof p.monitorName !== "string") p.monitorName = "";
-}
+for (const plan of plans.value) normalizePlan(plan);
 function persistPlans() {
   localStorage.setItem("plans", JSON.stringify(plans.value));
 }
@@ -371,17 +585,37 @@ const cycleShortcut = ref(
 watch(cycleShortcut, (v) => localStorage.setItem("cycleShortcut", v || ""));
 
 function planPayload(p) {
-  const mon = resolveMonitor(p);
+  const displays = p.displays.map((config) => {
+    const monitor = resolveMonitor(config);
+    return {
+      monitor_id: monitor ? monitorIdentity(monitor) : config.monitorId || null,
+      monitor_name: monitor
+        ? monitorNames.value[monitorIdentity(monitor)]?.trim() ||
+          monitor.friendly_name ||
+          ""
+        : monitorNames.value[config.monitorId]?.trim() ||
+          config.monitorName ||
+          "",
+      source_name: monitor ? monitor.source_name : config.sourceName,
+      width: config.width,
+      height: config.height,
+      refresh: config.refresh || 0,
+      hdr: !!config.hdr,
+    };
+  });
+  const first = displays[0];
   return {
     id: p.id,
     name: p.name,
-    source_name: mon ? mon.source_name : p.sourceName,
-    width: p.width,
-    height: p.height,
-    refresh: p.refresh || 0,
-    hdr: !!p.hdr,
+    source_name: first?.source_name || p.sourceName || "",
+    monitor_id: first?.monitor_id || p.monitorId || null,
+    width: first?.width || p.width || 0,
+    height: first?.height || p.height || 0,
+    refresh: first?.refresh || p.refresh || 0,
+    hdr: first?.hdr ?? !!p.hdr,
     bits: p.bits || 0,
     shortcut: p.shortcut || null,
+    displays,
   };
 }
 let syncTimer = null;
@@ -409,6 +643,36 @@ function toggleSettings() {
 function selectPlan(p) {
   showSettings.value = false;
   selectedId.value = p.id;
+}
+const draggedPlanId = ref(null);
+function movePlan(planId, offset) {
+  const index = plans.value.findIndex((plan) => plan.id === planId);
+  const targetIndex = index + offset;
+  if (index < 0 || targetIndex < 0 || targetIndex >= plans.value.length) return;
+  const [plan] = plans.value.splice(index, 1);
+  plans.value.splice(targetIndex, 0, plan);
+  persistPlans();
+}
+function startPlanDrag(event, plan) {
+  draggedPlanId.value = plan.id;
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("text/plain", plan.id);
+}
+function dropPlan(event, targetPlan) {
+  event.preventDefault();
+  const sourceId =
+    draggedPlanId.value || event.dataTransfer.getData("text/plain");
+  const sourceIndex = plans.value.findIndex((plan) => plan.id === sourceId);
+  const targetIndex = plans.value.findIndex(
+    (plan) => plan.id === targetPlan.id,
+  );
+  if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return;
+  const [plan] = plans.value.splice(sourceIndex, 1);
+  plans.value.splice(targetIndex, 0, plan);
+  persistPlans();
+}
+function endPlanDrag() {
+  draggedPlanId.value = null;
 }
 
 // ---------- 关闭行为（退出 / 隐藏到托盘） ----------
@@ -472,47 +736,25 @@ const selected = computed(
 const dirty = ref(false);
 const detail = reactive({
   name: "",
-  sourceName: "",
-  res: "",
-  refresh: 0,
-  hdr: false,
-  bits: 0,
+  displays: [],
   shortcut: "",
 });
+const detailDisplaysSorted = computed(() =>
+  [...detail.displays].sort(
+    (a, b) => Number(!!resolveMonitor(b)) - Number(!!resolveMonitor(a)),
+  ),
+);
 
 function detailSnapshot(d) {
-  return JSON.stringify([
-    d.name,
-    d.sourceName,
-    d.res,
-    d.refresh,
-    d.hdr,
-    d.shortcut,
-  ]);
+  return JSON.stringify([d.name, d.displays, d.shortcut]);
 }
 let savedSnap = "";
 
 function loadDetail(plan) {
   if (!plan) return;
-  const mon = resolveMonitor(plan) || monitorOf(plan.sourceName);
   detail.name = plan.name;
-  detail.sourceName = mon ? mon.source_name : plan.sourceName;
-  detail.res = `${plan.width}x${plan.height}`;
-  detail.refresh = plan.refresh;
-  detail.hdr = !!plan.hdr;
+  detail.displays = plan.displays.map((config) => ({ ...config }));
   detail.shortcut = plan.shortcut || "";
-  const avail = resolutions(detail.sourceName);
-  if (avail.length && !avail.some((r) => `${r.w}x${r.h}` === detail.res)) {
-    const mon = monitorOf(detail.sourceName);
-    detail.res = mon
-      ? `${mon.current.width}x${mon.current.height}`
-      : `${avail[0].w}x${avail[0].h}`;
-  }
-  const list = refreshes(detail.sourceName, detail.res);
-  if (list.length && !list.includes(detail.refresh)) {
-    detail.refresh = preferredRefresh(detail.sourceName, detail.res);
-  }
-  detail.bits = bitsOf(detail.sourceName, detail.res, detail.refresh);
   savedSnap = detailSnapshot(detail);
   dirty.value = false;
 }
@@ -520,45 +762,8 @@ watch(selected, (p) => loadDetail(p), { immediate: true });
 watch(monitors, () => {
   migratePlanMonitors();
   if (!selected.value) return;
-  // 有未保存修改时不要覆盖用户正在编辑的内容，除非当前显示器已失效
-  if (!dirty.value || !monitorOf(detail.sourceName)) loadDetail(selected.value);
+  if (!dirty.value) loadDetail(selected.value);
 });
-
-function onMonitorChange() {
-  const avail = resolutions(detail.sourceName);
-  if (avail.length && !avail.some((r) => `${r.w}x${r.h}` === detail.res)) {
-    const mon = monitorOf(detail.sourceName);
-    detail.res = mon
-      ? `${mon.current.width}x${mon.current.height}`
-      : `${avail[0].w}x${avail[0].h}`;
-  }
-  onResChange();
-}
-function onResChange() {
-  const list = refreshes(detail.sourceName, detail.res);
-  if (!list.includes(detail.refresh))
-    detail.refresh = preferredRefresh(detail.sourceName, detail.res);
-  detail.bits = bitsOf(detail.sourceName, detail.res, detail.refresh);
-}
-function onRefreshChange() {
-  detail.bits = bitsOf(detail.sourceName, detail.res, detail.refresh);
-}
-
-const resOfSelected = computed(() => resolutions(detail.sourceName));
-const refreshOfSelected = computed(() =>
-  refreshes(detail.sourceName, detail.res),
-);
-const currentRes = computed(() => {
-  const mon = monitorOf(detail.sourceName);
-  return mon ? `${mon.current.width}x${mon.current.height}` : "";
-});
-const realHdr = computed(() => {
-  const mon = monitorOf(detail.sourceName);
-  return mon ? mon.hdr_enabled : null;
-});
-const hdrSupportedOfSelected = computed(
-  () => monitorOf(detail.sourceName)?.hdr_supported ?? false,
-);
 
 watch(
   () => detailSnapshot(detail),
@@ -574,25 +779,27 @@ function saveDetail() {
     toast(t.value.needName);
     return;
   }
-  const mon = monitorOf(detail.sourceName);
-  if (!mon) {
-    toast(t.value.notFound);
+  if (!detail.displays.length) {
+    toast(t.value.noPlanDisplays);
     return;
   }
-  const [w, h] = (detail.res || "").split("x").map(Number);
-  if (!w || !h) {
+  if (detail.displays.some((config) => !config.width || !config.height)) {
     toast(t.value.notFound);
     return;
   }
   p.name = detail.name.trim();
-  p.sourceName = mon.source_name;
-  p.monitorId = mon.device_path || "";
-  p.monitorName = mon.friendly_name || "";
-  p.width = w;
-  p.height = h;
-  p.refresh = detail.refresh;
-  p.hdr = detail.hdr;
-  p.bits = detail.bits;
+  p.displays = detail.displays.map((config) => ({ ...config }));
+  const first = p.displays[0];
+  if (first) {
+    p.sourceName = first.sourceName;
+    p.monitorId = first.monitorId;
+    p.monitorName = first.monitorName;
+    p.width = first.width;
+    p.height = first.height;
+    p.refresh = first.refresh;
+    p.hdr = first.hdr;
+    p.bits = first.bits;
+  }
   p.shortcut = detail.shortcut;
   persistPlans();
   savedSnap = detailSnapshot(detail);
@@ -602,29 +809,58 @@ function saveDetail() {
 
 async function applyPlan(plan) {
   if (!plan) return;
-  let mon = resolveMonitor(plan);
-  if (!mon) {
-    // 刚开机或显示器热插拔时可能还没枚举到，重新枚举后再试一次
-    await refreshMonitors(3);
-    mon = resolveMonitor(plan);
-  }
-  if (!mon) {
+  await refreshMonitors(3);
+  const resolved = plan.displays
+    .map((config) => ({ config, monitor: resolveMonitor(config) }))
+    .filter(({ monitor }) => monitor);
+  if (!resolved.length) {
     toast(t.value.notFound);
     return;
   }
   try {
-    await invoke("apply_mode", {
-      sourceName: mon.source_name,
-      width: plan.width,
-      height: plan.height,
-      refresh: plan.refresh || 0,
-    });
-    await invoke("set_hdr", {
-      sourceName: mon.source_name,
-      enable: !!plan.hdr,
-    }).catch(() => {});
+    const appliedNames = [];
+    const failedNames = [];
+    for (const { config, monitor } of resolved) {
+      try {
+        await invoke("apply_mode", {
+          sourceName: monitor.source_name,
+          width: config.width,
+          height: config.height,
+          refresh: config.refresh || 0,
+        });
+        await invoke("set_hdr", {
+          sourceName: monitor.source_name,
+          monitorId: monitorIdentity(monitor),
+          enable: !!config.hdr,
+        }).catch((e) => {
+          console.error(`设置 ${monitor.friendly_name} 的 HDR 失败`, e);
+        });
+        appliedNames.push(
+          monitorOptionLabel(monitor, monitors.value.indexOf(monitor)),
+        );
+      } catch (e) {
+        failedNames.push(`${monitor.friendly_name}: ${String(e)}`);
+      }
+    }
     await refreshMonitors();
-    toast(t.value.applied);
+    if (!appliedNames.length) {
+      toast(failedNames.join("；") || t.value.notFound);
+      return;
+    }
+    const separator = lang.value === "zh" ? "、" : ", ";
+    const message = t.value.appliedTo.replace(
+      "{names}",
+      appliedNames.join(separator),
+    );
+    toast(
+      failedNames.length
+        ? message +
+            t.value.partialApply.replace(
+              "{names}",
+              failedNames.join(separator),
+            )
+        : message,
+    );
   } catch (e) {
     toast(String(e));
   }
@@ -634,50 +870,17 @@ async function applyPlan(plan) {
 const showDialog = ref(false);
 const dlg = reactive({
   name: "",
-  sourceName: "",
-  res: "",
-  refresh: 0,
-  hdr: false,
+  displays: [],
   shortcut: "",
 });
 
-function openNewDialog() {
+async function openNewDialog() {
   showSettings.value = false;
-  if (monitors.value.length === 0) refreshMonitors();
-  const first = monitors.value[0];
+  await refreshMonitors(3);
   dlg.name = "";
-  dlg.sourceName = first?.source_name || "";
-  const avail = resolutions(dlg.sourceName);
-  dlg.res = first
-    ? `${first.current.width}x${first.current.height}`
-    : avail[0]
-      ? `${avail[0].w}x${avail[0].h}`
-      : "";
-  dlg.refresh = preferredRefresh(dlg.sourceName, dlg.res);
-  dlg.hdr = first?.hdr_enabled || false;
+  dlg.displays = monitors.value.map(displayConfigForMonitor);
   dlg.shortcut = "";
   showDialog.value = true;
-}
-const dlgMonitor = computed(() => monitorOf(dlg.sourceName));
-const dlgResolutions = computed(() => resolutions(dlg.sourceName));
-const dlgRefreshes = computed(() => refreshes(dlg.sourceName, dlg.res));
-const dlgCurrentRes = computed(() => {
-  const mon = dlgMonitor.value;
-  return mon ? `${mon.current.width}x${mon.current.height}` : "";
-});
-watch(
-  () => dlg.sourceName,
-  () => {
-    const mon = dlgMonitor.value;
-    dlg.res = mon ? `${mon.current.width}x${mon.current.height}` : "";
-    dlg.refresh = preferredRefresh(dlg.sourceName, dlg.res);
-    dlg.hdr = mon?.hdr_enabled || false;
-  },
-);
-function onDlgResChange() {
-  const list = refreshes(dlg.sourceName, dlg.res);
-  if (!list.includes(dlg.refresh))
-    dlg.refresh = preferredRefresh(dlg.sourceName, dlg.res);
 }
 
 function confirmNewPlan() {
@@ -685,24 +888,28 @@ function confirmNewPlan() {
     toast(t.value.needName);
     return;
   }
-  if (!dlg.res) return;
-  const mon = monitorOf(dlg.sourceName);
-  if (!mon) {
+  if (!dlg.displays.length) {
+    toast(t.value.noPlanDisplays);
+    return;
+  }
+  if (dlg.displays.some((config) => !config.width || !config.height)) {
     toast(t.value.notFound);
     return;
   }
-  const [w, h] = dlg.res.split("x").map(Number);
+  const displays = dlg.displays.map((config) => ({ ...config }));
+  const first = displays[0];
   const plan = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     name: dlg.name.trim(),
-    sourceName: mon.source_name,
-    monitorId: mon.device_path || "",
-    monitorName: mon.friendly_name || "",
-    width: w,
-    height: h,
-    refresh: dlg.refresh,
-    hdr: dlg.hdr,
-    bits: bitsOf(dlg.sourceName, dlg.res, dlg.refresh),
+    displays,
+    sourceName: first.sourceName,
+    monitorId: first.monitorId,
+    monitorName: first.monitorName,
+    width: first.width,
+    height: first.height,
+    refresh: first.refresh,
+    hdr: first.hdr,
+    bits: first.bits,
     shortcut: dlg.shortcut,
   };
   plans.value.push(plan);
@@ -902,9 +1109,9 @@ onMounted(async () => {
   await refreshMonitors(8);
   migratePlanMonitors();
   await scheduleSyncNow();
-  // 开机阶段显示子系统可能延迟就绪：列表为空时持续重试，直到枚举成功
+  // 定期刷新完整列表，以检测运行期间的显示器热插拔。
   monitorPollTimer = setInterval(() => {
-    if (!monitors.value.length) refreshMonitors();
+    refreshMonitors();
   }, 4000);
   try {
     unlisteners.push(
@@ -918,7 +1125,24 @@ onMounted(async () => {
   unlisteners.push(
     await listen("plan-applied", async (ev) => {
       const p = ev.payload || {};
-      toast(p.ok ? `${t.value.applied} · ${p.msg}` : String(p.msg));
+      if (p.ok) {
+        const separator = lang.value === "zh" ? "、" : ", ";
+        const message = t.value.appliedTo.replace(
+          "{names}",
+          (p.applied || []).join(separator),
+        );
+        toast(
+          p.failed?.length
+            ? message +
+                t.value.partialApply.replace(
+                  "{names}",
+                  p.failed.join(separator),
+                )
+            : message,
+        );
+      } else {
+        toast(String(p.msg));
+      }
       if (p.planId) selectedId.value = p.planId;
       if (p.ok) await refreshMonitors();
     }),
@@ -941,9 +1165,20 @@ onUnmounted(() => {
   stopCapture();
 });
 
-function planSubtitle(p) {
-  const mon = resolveMonitor(p);
-  return `${p.width}x${p.height} @ ${p.refresh}${t.value.hzUnit}${mon ? " · " + mon.friendly_name : ""}`;
+function planDisplaySummaries(plan) {
+  if (!plan.displays.length) return [];
+  return plan.displays.map((config) => {
+    const monitor = resolveMonitor(config);
+    return {
+      name: monitor
+        ? monitorOptionLabel(monitor, monitors.value.indexOf(monitor))
+        : monitorNames.value[config.monitorId]?.trim() ||
+          config.monitorName ||
+          config.sourceName,
+      mode: `${config.width}x${config.height} @ ${config.refresh}${t.value.hzUnit}`,
+      online: !!monitor,
+    };
+  });
 }
 </script>
 
@@ -1005,7 +1240,10 @@ function planSubtitle(p) {
       <!-- 左侧：方案列表 -->
       <aside class="sidebar">
         <div class="sidebar-head">
-          <span class="section-title">{{ t.plans }}</span>
+          <div class="sidebar-title">
+            <span class="section-title">{{ t.plans }}</span>
+            <span class="monitor-count">{{ connectedMonitorSummary }}</span>
+          </div>
           <button class="btn primary sm" @click="openNewDialog">
             + {{ t.newPlan }}
           </button>
@@ -1015,24 +1253,71 @@ function planSubtitle(p) {
             v-for="p in plans"
             :key="p.id"
             class="plan-card"
-            :class="{ active: p.id === selectedId }"
+            :class="{
+              active: p.id === selectedId,
+              dragging: p.id === draggedPlanId,
+            }"
+            draggable="true"
+            @dragstart="startPlanDrag($event, p)"
+            @dragover.prevent
+            @drop.stop="dropPlan($event, p)"
+            @dragend="endPlanDrag"
             @click="selectPlan(p)"
           >
             <div class="plan-card-top">
               <span class="plan-name">{{ p.name }}</span>
-              <span class="hdr-badge" :class="{ on: p.hdr }">HDR</span>
-            </div>
-            <div class="plan-sub">{{ planSubtitle(p) }}</div>
-            <div class="plan-actions">
-              <button class="btn ghost xs" @click.stop="applyPlan(p)">
-                {{ t.apply }}
-              </button>
-              <button
-                class="btn ghost xs danger"
-                @click.stop="askDeletePlan(p.id)"
+              <span
+                class="hdr-badge"
+                :class="{ on: p.displays.some((display) => display.hdr) }"
+                >HDR</span
               >
-                {{ t.delete }}
-              </button>
+            </div>
+            <div v-if="!p.displays.length" class="plan-display-empty">
+              {{ t.noPlanDisplays }}
+            </div>
+            <div v-else class="plan-displays">
+              <div
+                v-for="(display, index) in planDisplaySummaries(p)"
+                :key="p.displays[index].monitorId || p.displays[index].sourceName"
+                class="plan-display-line"
+                :class="{ offline: !display.online }"
+              >
+                <span class="plan-display-name">{{ display.name }}</span>
+                <span class="plan-display-mode">{{ display.mode }}</span>
+              </div>
+            </div>
+            <div class="plan-actions">
+              <div class="plan-primary-actions">
+                <button class="btn ghost xs" @click.stop="applyPlan(p)">
+                  {{ t.apply }}
+                </button>
+                <button
+                  class="btn ghost xs danger"
+                  @click.stop="askDeletePlan(p.id)"
+                >
+                  {{ t.delete }}
+                </button>
+              </div>
+              <div class="plan-reorder">
+                <button
+                  class="btn ghost xs reorder-btn"
+                  :title="t.moveUp"
+                  :aria-label="t.moveUp"
+                  :disabled="plans[0] === p"
+                  @click.stop="movePlan(p.id, -1)"
+                >
+                  ↑
+                </button>
+                <button
+                  class="btn ghost xs reorder-btn"
+                  :title="t.moveDown"
+                  :aria-label="t.moveDown"
+                  :disabled="plans[plans.length - 1] === p"
+                  @click.stop="movePlan(p.id, 1)"
+                >
+                  ↓
+                </button>
+              </div>
             </div>
           </div>
           <div v-if="plans.length === 0" class="empty">{{ t.noPlans }}</div>
@@ -1175,82 +1460,157 @@ function planSubtitle(p) {
           </div>
 
           <div class="field">
-            <label>{{ t.monitor }}</label>
+            <div class="field-label-row">
+              <label>{{ t.monitorsInPlan }}</label>
+              <span class="monitor-count">{{ connectedMonitorSummary }}</span>
+            </div>
             <select
-              v-model="detail.sourceName"
               class="input"
-              @change="onMonitorChange"
+              :disabled="!availableMonitors(detail.displays).length"
+              @change="addMonitorFromSelect(detail.displays, $event)"
             >
+              <option value="">{{ t.addMonitor }}</option>
               <option
-                v-for="m in monitors"
-                :key="m.source_name"
-                :value="m.source_name"
+                v-for="(m, index) in availableMonitors(detail.displays)"
+                :key="monitorIdentity(m)"
+                :value="monitorIdentity(m)"
               >
-                {{ m.friendly_name }}
+                {{ monitorOptionLabel(m, index) }}
               </option>
             </select>
           </div>
 
-          <div class="grid2">
-            <div class="field">
-              <label>{{ t.resolution }}</label>
-              <select v-model="detail.res" class="input" @change="onResChange">
-                <option
-                  v-for="r in resOfSelected"
-                  :key="r.w + 'x' + r.h"
-                  :value="r.w + 'x' + r.h"
-                >
-                  {{ r.w }} × {{ r.h
-                  }}<template v-if="currentRes === r.w + 'x' + r.h">
-                    · {{ t.current }}</template
-                  >
-                </option>
-              </select>
-            </div>
-            <div class="field">
-              <label>{{ t.refresh }}</label>
-              <select
-                v-model.number="detail.refresh"
-                class="input"
-                @change="onRefreshChange"
-              >
-                <option v-for="r in refreshOfSelected" :key="r" :value="r">
-                  {{ r }} {{ t.hzUnit }}
-                </option>
-              </select>
-            </div>
+          <div v-if="!detail.displays.length" class="empty display-empty">
+            {{ t.noPlanDisplays }}
           </div>
-
-          <div class="grid2">
-            <div class="field inline">
-              <label>{{ t.hdr }}</label>
-              <label class="switch">
-                <input
-                  type="checkbox"
-                  v-model="detail.hdr"
-                  :disabled="!hdrSupportedOfSelected"
-                />
-                <span class="track"><span class="thumb"></span></span>
-                <span class="switch-label dim">
-                  {{
-                    hdrSupportedOfSelected
-                      ? detail.hdr
-                        ? t.hdrOn
-                        : t.hdrOff
-                      : t.hdrUnsupported
-                  }}
-                </span>
-              </label>
-              <span class="hdr-state" v-if="realHdr !== null">
-                {{ t.current }}: {{ realHdr ? t.hdrOn : t.hdrOff }}
-              </span>
-            </div>
-            <div class="field inline">
-              <label>{{ t.bits }}</label>
-              <span class="static-value"
-                >{{ detail.bits }} {{ t.bitsUnit }}</span
-              >
-            </div>
+          <div class="display-config-list">
+            <section
+              v-for="(config, index) in detailDisplaysSorted"
+              :key="config.monitorId || config.sourceName || index"
+              class="display-config"
+              :class="{ disconnected: !resolveMonitor(config) }"
+            >
+              <div class="display-config-head">
+                <strong>{{ displayConfigName(config) }}</strong>
+                <div class="display-config-actions">
+                  <button
+                    v-if="resolveMonitor(config)"
+                    class="btn ghost xs"
+                    @click="openMonitorRename(config)"
+                  >
+                    {{ t.renameMonitor }}
+                  </button>
+                  <button
+                    class="btn ghost xs danger"
+                    @click="removeMonitorConfig(detail.displays, config)"
+                  >
+                    {{ t.removeMonitor }}
+                  </button>
+                </div>
+              </div>
+              <div class="field">
+                <label>{{ t.monitor }}</label>
+                <select
+                  v-model="config.monitorId"
+                  class="input"
+                  :disabled="!monitors.length"
+                  @change="onConfigMonitorChange(config)"
+                >
+                  <option
+                    v-if="config.monitorId && !resolveMonitor(config)"
+                    :value="config.monitorId"
+                    disabled
+                  >
+                    {{ displayConfigName(config) }}
+                  </option>
+                  <option
+                    v-for="(m, monitorIndex) in monitorOptionsForConfig(
+                      config,
+                      detail.displays,
+                    )"
+                    :key="monitorIdentity(m)"
+                    :value="monitorIdentity(m)"
+                  >
+                    {{ monitorOptionLabel(m, monitorIndex) }}
+                  </option>
+                </select>
+              </div>
+              <div class="grid2">
+                <div class="field">
+                  <label>{{ t.resolution }}</label>
+                  <select
+                    class="input"
+                    :value="`${config.width}x${config.height}`"
+                    :disabled="!resolveMonitor(config)"
+                    @change="setConfigResolution(config, $event.target.value)"
+                  >
+                    <option
+                      v-for="r in resolutions(config.sourceName)"
+                      :key="r.w + 'x' + r.h"
+                      :value="r.w + 'x' + r.h"
+                    >
+                      {{ r.w }} × {{ r.h
+                      }}<template
+                        v-if="
+                          displayCurrentResolution(config) ===
+                          r.w + 'x' + r.h
+                        "
+                      >
+                        · {{ t.current }}</template
+                      >
+                    </option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>{{ t.refresh }}</label>
+                  <select
+                    v-model.number="config.refresh"
+                    class="input"
+                    :disabled="!resolveMonitor(config)"
+                    @change="onConfigRefreshChange(config)"
+                  >
+                    <option
+                      v-for="r in refreshes(
+                        config.sourceName,
+                        `${config.width}x${config.height}`,
+                      )"
+                      :key="r"
+                      :value="r"
+                    >
+                      {{ r }} {{ t.hzUnit }}
+                    </option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid2">
+                <div class="field inline">
+                  <label>{{ t.hdr }}</label>
+                  <label class="switch">
+                    <input
+                      type="checkbox"
+                      v-model="config.hdr"
+                      :disabled="!resolveMonitor(config)?.hdr_supported"
+                    />
+                    <span class="track"><span class="thumb"></span></span>
+                    <span class="switch-label dim">
+                      {{
+                        resolveMonitor(config)?.hdr_supported
+                          ? config.hdr
+                            ? t.hdrOn
+                            : t.hdrOff
+                          : t.hdrUnsupported
+                      }}
+                    </span>
+                  </label>
+                </div>
+                <div class="field inline">
+                  <label>{{ t.bits }}</label>
+                  <span class="static-value"
+                    >{{ config.bits }} {{ t.bitsUnit }}</span
+                  >
+                </div>
+              </div>
+            </section>
           </div>
 
           <div class="grid2">
@@ -1319,64 +1679,128 @@ function planSubtitle(p) {
           />
         </div>
         <div class="field">
-          <label>{{ t.monitor }}</label>
-          <select v-model="dlg.sourceName" class="input">
+          <div class="field-label-row">
+            <label>{{ t.monitorsInPlan }}</label>
+            <span class="monitor-count">{{ connectedMonitorSummary }}</span>
+          </div>
+          <select
+            class="input"
+            :disabled="!availableMonitors(dlg.displays).length"
+            @change="addMonitorFromSelect(dlg.displays, $event)"
+          >
+            <option value="">{{ t.addMonitor }}</option>
             <option
-              v-for="m in monitors"
-              :key="m.source_name"
-              :value="m.source_name"
+              v-for="(m, index) in availableMonitors(dlg.displays)"
+              :key="monitorIdentity(m)"
+              :value="monitorIdentity(m)"
             >
-              {{ m.friendly_name }}
+              {{ monitorOptionLabel(m, index) }}
             </option>
           </select>
         </div>
-        <div class="grid2">
-          <div class="field">
-            <label>{{ t.resolution }}</label>
-            <select v-model="dlg.res" class="input" @change="onDlgResChange">
-              <option
-                v-for="r in dlgResolutions"
-                :key="r.w + 'x' + r.h"
-                :value="r.w + 'x' + r.h"
-              >
-                {{ r.w }} × {{ r.h
-                }}<template v-if="dlgCurrentRes === r.w + 'x' + r.h">
-                  · {{ t.current }}</template
-                >
-              </option>
-            </select>
-          </div>
-          <div class="field">
-            <label>{{ t.refresh }}</label>
-            <select v-model.number="dlg.refresh" class="input">
-              <option v-for="r in dlgRefreshes" :key="r" :value="r">
-                {{ r }} {{ t.hzUnit }}
-              </option>
-            </select>
-          </div>
-        </div>
 
-        <div class="grid2">
-          <div class="field">
-            <label>{{ t.hdr }}</label>
-            <label class="switch">
-              <input
-                type="checkbox"
-                v-model="dlg.hdr"
-                :disabled="!hdrSupportedOfSelected"
-              />
-              <span class="track"><span class="thumb"></span></span>
-              <span class="switch-label dim">
-                {{
-                  hdrSupportedOfSelected
-                    ? dlg.hdr
-                      ? t.hdrOn
-                      : t.hdrOff
-                    : t.hdrUnsupported
-                }}
-              </span>
-            </label>
-          </div>
+        <div v-if="!dlg.displays.length" class="empty display-empty">
+          {{ monitors.length ? t.noPlanDisplays : t.noMonitors }}
+        </div>
+        <div class="display-config-list">
+          <section
+            v-for="(config, index) in dlg.displays"
+            :key="config.monitorId || config.sourceName || index"
+            class="display-config"
+          >
+            <div class="display-config-head">
+              <strong>{{ displayConfigName(config) }}</strong>
+              <div class="display-config-actions">
+                <button
+                  v-if="resolveMonitor(config)"
+                  class="btn ghost xs"
+                  @click="openMonitorRename(config)"
+                >
+                  {{ t.renameMonitor }}
+                </button>
+                <button
+                  class="btn ghost xs danger"
+                  @click="removeMonitorConfig(dlg.displays, config)"
+                >
+                  {{ t.removeMonitor }}
+                </button>
+              </div>
+            </div>
+            <div class="grid2">
+              <div class="field">
+                <label>{{ t.resolution }}</label>
+                <select
+                  class="input"
+                  :value="`${config.width}x${config.height}`"
+                  :disabled="!resolveMonitor(config)"
+                  @change="setConfigResolution(config, $event.target.value)"
+                >
+                  <option
+                    v-for="r in resolutions(config.sourceName)"
+                    :key="r.w + 'x' + r.h"
+                    :value="r.w + 'x' + r.h"
+                  >
+                    {{ r.w }} × {{ r.h
+                    }}<template
+                      v-if="
+                        displayCurrentResolution(config) === r.w + 'x' + r.h
+                      "
+                    >
+                      · {{ t.current }}</template
+                    >
+                  </option>
+                </select>
+              </div>
+              <div class="field">
+                <label>{{ t.refresh }}</label>
+                <select
+                  v-model.number="config.refresh"
+                  class="input"
+                  :disabled="!resolveMonitor(config)"
+                  @change="onConfigRefreshChange(config)"
+                >
+                  <option
+                    v-for="r in refreshes(
+                      config.sourceName,
+                      `${config.width}x${config.height}`,
+                    )"
+                    :key="r"
+                    :value="r"
+                  >
+                    {{ r }} {{ t.hzUnit }}
+                  </option>
+                </select>
+              </div>
+            </div>
+            <div class="grid2">
+              <div class="field">
+                <label>{{ t.hdr }}</label>
+                <label class="switch">
+                  <input
+                    type="checkbox"
+                    v-model="config.hdr"
+                    :disabled="!resolveMonitor(config)?.hdr_supported"
+                  />
+                  <span class="track"><span class="thumb"></span></span>
+                  <span class="switch-label dim">
+                    {{
+                      resolveMonitor(config)?.hdr_supported
+                        ? config.hdr
+                          ? t.hdrOn
+                          : t.hdrOff
+                        : t.hdrUnsupported
+                    }}
+                  </span>
+                </label>
+              </div>
+              <div class="field inline">
+                <label>{{ t.bits }}</label>
+                <span class="static-value"
+                  >{{ config.bits }} {{ t.bitsUnit }}</span
+                >
+              </div>
+            </div>
+          </section>
         </div>
 
         <div class="field">
@@ -1410,8 +1834,43 @@ function planSubtitle(p) {
           <button class="btn ghost" @click="showDialog = false">
             {{ t.cancel }}
           </button>
-          <button class="btn primary" @click="confirmNewPlan">
+          <button
+            class="btn primary"
+            :disabled="!dlg.displays.length"
+            @click="confirmNewPlan"
+          >
             {{ t.confirm }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div
+      class="modal-mask"
+      v-if="showMonitorRenameDialog"
+      @click.self="showMonitorRenameDialog = false"
+    >
+      <div class="modal confirm-modal">
+        <h3>{{ t.monitorNameTitle }}</h3>
+        <p class="modal-text">
+          {{ monitorById(renameMonitorId)?.friendly_name || renameMonitorId }}
+        </p>
+        <p class="modal-hint">{{ t.monitorNameHint }}</p>
+        <input
+          v-model="renameMonitorValue"
+          class="input"
+          :placeholder="t.monitorNamePlaceholder"
+          @keyup.enter="saveMonitorName"
+        />
+        <div class="modal-actions">
+          <button
+            class="btn ghost"
+            @click="showMonitorRenameDialog = false"
+          >
+            {{ t.cancel }}
+          </button>
+          <button class="btn primary" @click="saveMonitorName">
+            {{ t.save }}
           </button>
         </div>
       </div>
@@ -1644,6 +2103,13 @@ body {
 .lang-btn:hover {
   background: var(--card-hover);
 }
+.display-config.disconnected {
+  border-color: rgba(196, 43, 28, 0.45);
+  background: rgba(196, 43, 28, 0.08);
+}
+.display-config.disconnected .display-config-head strong {
+  color: var(--danger);
+}
 
 .icon-btn {
   display: inline-flex;
@@ -1693,6 +2159,19 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+.sidebar-title {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.monitor-count {
+  align-self: flex-start;
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.4;
 }
 .section-title {
   font-size: 15px;
@@ -1716,6 +2195,12 @@ body {
     border-color 0.15s,
     background 0.15s;
   box-shadow: var(--shadow);
+}
+.plan-card[draggable="true"] {
+  cursor: grab;
+}
+.plan-card.dragging {
+  opacity: 0.48;
 }
 .plan-card:hover {
   background: var(--card-hover);
@@ -1749,15 +2234,100 @@ body {
   background: var(--accent);
   color: var(--accent-text);
 }
+.plan-displays {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+}
+.plan-display-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.plan-display-name {
+  min-width: 0;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plan-display-mode {
+  flex-shrink: 0;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.plan-display-line.offline .plan-display-name {
+  color: var(--danger);
+}
+.plan-display-empty {
+  margin-top: 8px;
+  color: var(--text-2);
+  font-size: 11px;
+}
 .plan-sub {
   font-size: 12px;
   color: var(--text-2);
   margin-top: 4px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.display-config-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.display-config {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card-hover);
+}
+.display-config-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.display-config-head strong {
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.display-config-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+}
+.display-empty {
+  padding: 14px 10px;
 }
 .plan-actions {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 6px;
   margin-top: 10px;
+}
+.plan-primary-actions,
+.plan-reorder {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.reorder-btn {
+  min-width: 26px;
+  padding: 2px 6px !important;
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 .shortcut-tip {
   font-size: 11px;
@@ -1935,6 +2505,12 @@ body {
   flex-direction: column;
   gap: 6px;
 }
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .field:not(.inline) > .switch {
   align-self: flex-start;
 }
@@ -2060,6 +2636,7 @@ select.input {
 .modal {
   width: 460px;
   max-width: calc(100vw - 40px);
+  max-height: calc(100vh - 40px);
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -2068,6 +2645,7 @@ select.input {
   flex-direction: column;
   gap: 16px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+  overflow-y: auto;
 }
 .modal h3 {
   font-size: 16px;

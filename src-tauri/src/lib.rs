@@ -23,13 +23,34 @@ pub struct MonitorInfo {
     pub hdr_enabled: bool,
 }
 
-/// 前端托管过来的"方案"：分辨率+刷新率+HDR+可选快捷键
+/// 方案中每个显示器各自的显示模式。
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlanDisplay {
+    #[serde(default)]
+    pub monitor_id: Option<String>,
+    #[serde(default)]
+    pub monitor_name: String,
+    #[serde(default)]
+    pub source_name: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub refresh: u32,
+    #[serde(default)]
+    pub hdr: Option<bool>,
+}
+
+/// 前端托管过来的方案：多显示器配置 + 可选快捷键
 #[derive(Debug, Clone, Deserialize)]
 pub struct Plan {
     pub id: String,
     #[serde(default)]
     pub name: String,
     pub source_name: String,
+    #[serde(default)]
+    pub monitor_id: Option<String>,
     pub width: u32,
     pub height: u32,
     #[serde(default)]
@@ -41,6 +62,8 @@ pub struct Plan {
     /// 形如 "Ctrl+Alt+F1"，空串/缺省表示未绑定
     #[serde(default)]
     pub shortcut: Option<String>,
+    #[serde(default)]
+    pub displays: Vec<PlanDisplay>,
 }
 
 // ---- Win32 实现（仅 Windows） ----
@@ -237,11 +260,39 @@ mod win {
         }
     }
 
-    fn find_target(source_name: &str) -> Option<(LUID, u32)> {
-        active_paths()
+    fn find_target(source_name: &str, monitor_id: Option<&str>) -> Option<(LUID, u32)> {
+        let paths = active_paths();
+        if let Some(device_path) = monitor_id.filter(|id| !id.is_empty()) {
+            if let Some(path) = paths.iter().find(|p| p.device_path == device_path) {
+                return Some((path.adapter_id, path.target_id));
+            }
+            if device_path.starts_with(r"\\?\") {
+                return None;
+            }
+        }
+        paths
             .into_iter()
             .find(|p| p.source_name == source_name)
             .map(|p| (p.adapter_id, p.target_id))
+    }
+
+    pub fn source_name_for_monitor(
+        source_name: &str,
+        monitor_id: Option<&str>,
+    ) -> Option<String> {
+        let paths = active_paths();
+        if let Some(device_path) = monitor_id.filter(|id| !id.is_empty()) {
+            if let Some(path) = paths.iter().find(|p| p.device_path == device_path) {
+                return Some(path.source_name.clone());
+            }
+            if device_path.starts_with(r"\\?\") {
+                return None;
+            }
+        }
+        paths
+            .into_iter()
+            .find(|path| path.source_name == source_name)
+            .map(|path| path.source_name)
     }
 
     pub fn list_monitors() -> Vec<MonitorInfo> {
@@ -308,9 +359,13 @@ mod win {
         }
     }
 
-    pub fn set_hdr(source_name: &str, enable: bool) -> Result<bool, String> {
-        let (adapter_id, target_id) =
-            find_target(source_name).ok_or_else(|| "找不到该显示器活动路径".to_string())?;
+    pub fn set_hdr(
+        source_name: &str,
+        monitor_id: Option<&str>,
+        enable: bool,
+    ) -> Result<bool, String> {
+        let (adapter_id, target_id) = find_target(source_name, monitor_id)
+            .ok_or_else(|| "找不到该显示器活动路径".to_string())?;
         unsafe {
             let mut packet = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
                 header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -342,10 +397,16 @@ mod win {
     pub fn list_monitors() -> Vec<MonitorInfo> {
         Vec::new()
     }
+    pub fn source_name_for_monitor(
+        source_name: &str,
+        _monitor_id: Option<&str>,
+    ) -> Option<String> {
+        Some(source_name.to_string())
+    }
     pub fn apply_mode(_s: &str, _w: u32, _h: u32, _r: u32) -> Result<Mode, String> {
         Err("此功能仅支持 Windows".into())
     }
-    pub fn set_hdr(_s: &str, _e: bool) -> Result<bool, String> {
+    pub fn set_hdr(_s: &str, _id: Option<&str>, _e: bool) -> Result<bool, String> {
         Err("此功能仅支持 Windows".into())
     }
 }
@@ -368,8 +429,8 @@ fn apply_mode(
 }
 
 #[tauri::command]
-fn set_hdr(source_name: String, enable: bool) -> Result<bool, String> {
-    win::set_hdr(&source_name, enable)
+fn set_hdr(source_name: String, monitor_id: Option<String>, enable: bool) -> Result<bool, String> {
+    win::set_hdr(&source_name, monitor_id.as_deref(), enable)
 }
 
 /// 真正退出应用：关闭确认弹窗里选择“直接关闭”时由前端调用
@@ -441,18 +502,72 @@ fn norm_shortcut(s: &Option<String>) -> Option<String> {
     }
 }
 
+struct ApplySummary {
+    applied: Vec<String>,
+    failed: Vec<String>,
+}
+
 /// 应用一个方案：切分辨率/刷新率，必要时设置 HDR
-fn apply_plan_core(plan: &Plan) -> Result<String, String> {
+fn apply_plan_core(plan: &Plan) -> Result<ApplySummary, String> {
+    if !plan.displays.is_empty() {
+        let mut applied = Vec::with_capacity(plan.displays.len());
+        let mut failed = Vec::new();
+        for display in &plan.displays {
+            let Some(source_name) = win::source_name_for_monitor(
+                &display.source_name,
+                display.monitor_id.as_deref(),
+            ) else {
+                continue;
+            };
+            let name = if display.monitor_name.is_empty() {
+                &display.source_name
+            } else {
+                &display.monitor_name
+            };
+            if let Err(error) = win::apply_mode(
+                &source_name,
+                display.width,
+                display.height,
+                display.refresh,
+            ) {
+                failed.push(format!("{name}: {error}"));
+                continue;
+            }
+            if let Some(hdr) = display.hdr {
+                if let Err(e) = win::set_hdr(
+                    &source_name,
+                    display.monitor_id.as_deref(),
+                    hdr,
+                ) {
+                    eprintln!(
+                        "HDR 设置失败（{} 分辨率已切换）: {e}",
+                        name
+                    );
+                }
+            }
+            applied.push(name.to_string());
+        }
+        if applied.is_empty() {
+            return Err(if failed.is_empty() {
+                "方案中的显示器均未连接".to_string()
+            } else {
+                failed.join("；")
+            });
+        }
+        return Ok(ApplySummary { applied, failed });
+    }
+
+    // 兼容升级前已保存的单显示器方案。
     win::apply_mode(&plan.source_name, plan.width, plan.height, plan.refresh)?;
     if let Some(hdr) = plan.hdr {
-        if let Err(e) = win::set_hdr(&plan.source_name, hdr) {
+        if let Err(e) = win::set_hdr(&plan.source_name, plan.monitor_id.as_deref(), hdr) {
             eprintln!("HDR 设置失败（分辨率已切换）: {e}");
         }
     }
-    Ok(format!(
-        "{} · {}x{} @{}Hz",
-        plan.name, plan.width, plan.height, plan.refresh
-    ))
+    Ok(ApplySummary {
+        applied: vec![plan.source_name.clone()],
+        failed: Vec::new(),
+    })
 }
 
 /// 收集要注册的快捷键：方案快捷键 + 循环快捷键（去重，冲突时方案优先）
@@ -552,9 +667,18 @@ fn cycle_apply(app: &AppHandle) {
     emit_apply(app, &next.1, || apply_plan_core(&next.0));
 }
 
-fn emit_apply<F: FnOnce() -> Result<String, String>>(app: &AppHandle, plan_id: &str, f: F) {
+fn emit_apply<F: FnOnce() -> Result<ApplySummary, String>>(
+    app: &AppHandle,
+    plan_id: &str,
+    f: F,
+) {
     let payload = match f() {
-        Ok(desc) => json!({ "planId": plan_id, "ok": true, "msg": desc }),
+        Ok(summary) => json!({
+            "planId": plan_id,
+            "ok": true,
+            "applied": summary.applied,
+            "failed": summary.failed,
+        }),
         Err(e) => json!({ "planId": plan_id, "ok": false, "msg": e }),
     };
     let _ = app.emit("plan-applied", payload);
