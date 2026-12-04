@@ -73,7 +73,7 @@
 
 ## 下载与安装
 
-前往 [Releases](https://github.com/LFT135/SnapRes/releases) 下载 `SnapRes_0.1.5_x64-setup.exe`，双击安装（会请求管理员权限），安装完成后从开始菜单或托盘启动。
+前往 [Releases](https://github.com/LFT135/SnapRes/releases) 下载 `SnapRes_0.1.6_x64-setup.exe`，双击安装（会请求管理员权限），安装完成后从开始菜单或托盘启动。
 
 系统要求：
 
@@ -99,6 +99,12 @@ npm run tauri build   # 构建，产物在 src-tauri/target/release/bundle/nsis/
 - 全局快捷键被其他程序占用时只能报告失败，无法抢占。
 
 ## 更新日志
+
+### v0.1.6
+
+- 全面升级为 WinUI 3 / Windows 11 视觉风格：新增完整设计令牌（浅色/深色）、系统主题色跟随（`AccentColor`）、4px/8px 圆角与悬停/按下微交互。
+- Windows 11 下启用 Mica 材质背景（窗口透明 + `windowEffects`），非 Win11 自动回退实体背景。
+- 深浅色模式未手动设置时跟随系统主题，手动切换后记为偏好。
 
 ### v0.1.5
 

@@ -209,12 +209,24 @@ function toggleLang() {
 }
 
 // ---------- 深色模式 ----------
-const dark = ref(localStorage.getItem("dark") !== "0");
+// 未手动设置过时跟随系统主题；用户在设置里切换后记为偏好
+const prefersDark = window.matchMedia("(prefers-color-scheme: dark)");
+const dark = ref(
+  localStorage.getItem("dark") === null
+    ? prefersDark.matches
+    : localStorage.getItem("dark") !== "0",
+);
 function applyTheme() {
   document.documentElement.dataset.theme = dark.value ? "dark" : "light";
-  localStorage.setItem("dark", dark.value ? "1" : "0");
+}
+function setDark(v) {
+  dark.value = v;
+  localStorage.setItem("dark", v ? "1" : "0");
 }
 watch(dark, applyTheme);
+prefersDark.addEventListener("change", (e) => {
+  if (localStorage.getItem("dark") === null) dark.value = e.matches;
+});
 
 // ---------- 自启 ----------
 const autostart = ref(false);
@@ -644,7 +656,19 @@ function selectPlan(p) {
   showSettings.value = false;
   selectedId.value = p.id;
 }
+// ---------- 方案拖拽排序（自定义 pointer 拖拽，支持“跟随鼠标”） ----------
 const draggedPlanId = ref(null);
+const dragPointer = reactive({ x: 0, y: 0 });
+const dragOverIndex = ref(-1);
+let dragPending = false;
+let dragActive = false;
+let dragStartX = 0;
+let dragStartY = 0;
+
+const draggedPlan = computed(
+  () => plans.value.find((p) => p.id === draggedPlanId.value) || null,
+);
+
 function movePlan(planId, offset) {
   const index = plans.value.findIndex((plan) => plan.id === planId);
   const targetIndex = index + offset;
@@ -653,26 +677,81 @@ function movePlan(planId, offset) {
   plans.value.splice(targetIndex, 0, plan);
   persistPlans();
 }
-function startPlanDrag(event, plan) {
+
+function onCardPointerDown(event, plan) {
+  if (event.button !== 0) return;
+  // 按下在按钮/输入等可交互元素上时不启动拖拽
+  if (event.target.closest("button, a, input, select, label")) return;
+  dragPending = true;
+  dragActive = false;
+  dragStartX = event.clientX;
+  dragStartY = event.clientY;
   draggedPlanId.value = plan.id;
-  event.dataTransfer.effectAllowed = "move";
-  event.dataTransfer.setData("text/plain", plan.id);
+  try {
+    event.currentTarget.setPointerCapture(event.pointerId);
+  } catch (e) {
+    /* 忽略：部分环境不支持捕获 */
+  }
+  window.addEventListener("pointermove", onDragPointerMove);
+  window.addEventListener("pointerup", onDragPointerUp);
 }
-function dropPlan(event, targetPlan) {
-  event.preventDefault();
-  const sourceId =
-    draggedPlanId.value || event.dataTransfer.getData("text/plain");
-  const sourceIndex = plans.value.findIndex((plan) => plan.id === sourceId);
-  const targetIndex = plans.value.findIndex(
-    (plan) => plan.id === targetPlan.id,
-  );
-  if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return;
-  const [plan] = plans.value.splice(sourceIndex, 1);
-  plans.value.splice(targetIndex, 0, plan);
-  persistPlans();
+
+function cardAtPoint(x, y) {
+  const cards = Array.from(document.querySelectorAll(".plan-card"));
+  for (let i = 0; i < cards.length; i++) {
+    const r = cards[i].getBoundingClientRect();
+    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      return { index: i, rect: r };
+    }
+  }
+  return null;
 }
-function endPlanDrag() {
+
+function onDragPointerMove(event) {
+  const dx = event.clientX - dragStartX;
+  const dy = event.clientY - dragStartY;
+  // 移动超过阈值才算拖拽，避免误触
+  if (!dragActive && Math.hypot(dx, dy) < 6) return;
+  dragActive = true;
+  dragPointer.x = event.clientX;
+  dragPointer.y = event.clientY;
+  const hit = cardAtPoint(event.clientX, event.clientY);
+  dragOverIndex.value = hit ? hit.index : -1;
+}
+
+function onDragPointerUp() {
+  window.removeEventListener("pointermove", onDragPointerMove);
+  window.removeEventListener("pointerup", onDragPointerUp);
+  const wasActive = dragActive;
+  const planId = draggedPlanId.value;
+  const sourceIndex = plans.value.findIndex((p) => p.id === planId);
+  const overIndex = dragOverIndex.value;
+
+  if (wasActive && sourceIndex >= 0 && overIndex >= 0) {
+    // 按悬停卡片的中线决定插入到其前/后
+    const hit = cardAtPoint(dragPointer.x, dragPointer.y);
+    let insertAt = overIndex;
+    if (hit && dragPointer.y > hit.rect.top + hit.rect.height / 2) {
+      insertAt = overIndex + 1;
+    }
+    if (insertAt !== sourceIndex) {
+      const [plan] = plans.value.splice(sourceIndex, 1);
+      if (insertAt > sourceIndex) insertAt -= 1;
+      plans.value.splice(insertAt, 0, plan);
+      persistPlans();
+    }
+  } else if (!wasActive && planId) {
+    // 未拖动，视为点击选中
+    const p = plans.value.find((item) => item.id === planId);
+    if (p) selectPlan(p);
+  }
+
   draggedPlanId.value = null;
+  dragPointer.x = 0;
+  dragPointer.y = 0;
+  dragOverIndex.value = -1;
+  dragPending = false;
+  dragActive = false;
 }
 
 // ---------- 关闭行为（退出 / 隐藏到托盘） ----------
@@ -1105,6 +1184,14 @@ onMounted(async () => {
     console.error("注册关闭拦截失败", e);
   }
   applyTheme();
+  // Windows 11 启用 Mica 材质；其余系统走实体背景回退
+  try {
+    if (await invoke("is_windows_11")) {
+      document.documentElement.dataset.mica = "1";
+    }
+  } catch (e) {
+    console.error("查询系统版本失败", e);
+  }
   autostart.value = await isEnabled().catch(() => false);
   await refreshMonitors(8);
   migratePlanMonitors();
@@ -1250,19 +1337,18 @@ function planDisplaySummaries(plan) {
         </div>
         <div class="plan-list">
           <div
-            v-for="p in plans"
+            v-for="(p, index) in plans"
             :key="p.id"
             class="plan-card"
             :class="{
               active: p.id === selectedId,
               dragging: p.id === draggedPlanId,
+              'drop-over':
+                draggedPlanId !== null &&
+                dragOverIndex === index &&
+                draggedPlanId !== p.id,
             }"
-            draggable="true"
-            @dragstart="startPlanDrag($event, p)"
-            @dragover.prevent
-            @drop.stop="dropPlan($event, p)"
-            @dragend="endPlanDrag"
-            @click="selectPlan(p)"
+            @pointerdown="onCardPointerDown($event, p)"
           >
             <div class="plan-card-top">
               <span class="plan-name">{{ p.name }}</span>
@@ -1343,7 +1429,11 @@ function planDisplaySummaries(plan) {
               <div class="settings-desc">{{ t.darkDesc }}</div>
             </div>
             <label class="switch">
-              <input type="checkbox" v-model="dark" />
+              <input
+                type="checkbox"
+                :checked="dark"
+                @change="setDark($event.target.checked)"
+              />
               <span class="track"><span class="thumb"></span></span>
             </label>
           </div>
@@ -1942,42 +2032,126 @@ function planDisplaySummaries(plan) {
     <transition name="toast">
       <div class="toast" v-if="toastMsg">{{ toastMsg }}</div>
     </transition>
+
+    <!-- 拖拽幽灵：跟随鼠标移动 -->
+    <div
+      v-if="draggedPlanId && dragActive"
+      class="drag-ghost"
+      :style="{ left: dragPointer.x + 'px', top: dragPointer.y + 'px' }"
+    >
+      {{ draggedPlan?.name }}
+    </div>
   </div>
 </template>
 
 <style>
-/* ============ Fluent 风格基础 ============ */
+/* ============ WinUI 3 设计令牌 ============ */
 :root {
-  --bg: #f3f3f3;
-  --card: #ffffff;
-  --card-hover: #f9f9f9;
-  --border: #e5e5e5;
-  --border-strong: #d1d1d1;
-  --text: #1b1b1b;
-  --text-2: #616161;
-  --accent: #0067c0;
-  --accent-hover: #1975c5;
-  --accent-text: #ffffff;
-  --danger: #c42b1c;
-  --shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
-  --radius: 8px;
+  color-scheme: light;
+
+  /* 字体（Segoe UI Variable 优先） */
   --font:
     "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui,
     sans-serif;
+  --font-display:
+    "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui,
+    sans-serif;
+
+  /* 强调色：跟随系统主题色（不支持时回退为固定值） */
+  --accent: #0067c0;
+  --accent-text: #ffffff;
+  --accent-subtle: rgba(0, 103, 192, 0.1);
+
+  /* 文本 */
+  --text: #1b1b1b;
+  --text-2: #5d5d5d;
+  --text-3: #8a8a8a;
+
+  /* 表面填充 */
+  --bg: #f3f3f3;
+  --card: #ffffff;
+  --card-hover: #f9f9f9;
+  --card-pressed: #f0f0f0;
+  --subtle: rgba(0, 0, 0, 0.04);
+  --border: #e5e5e5;
+  --border-strong: #d1d1d1;
+
+  /* 语义色 */
+  --danger: #c42b1c;
+  --warning: #e8a33d;
+  --success: #2ea043;
+
+  /* 圆角：控件 4px，表面 8px */
+  --radius-control: 4px;
+  --radius-surface: 8px;
+  --radius: 8px; /* 兼容旧引用 */
+
+  /* 动效时长与缓动（WinUI 常用 83ms / 167ms） */
+  --dur-fast: 83ms;
+  --dur: 167ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /* 阴影层级 */
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 16px rgba(0, 0, 0, 0.06);
+  --shadow-dialog: 0 8px 32px rgba(0, 0, 0, 0.25);
 }
+
 :root[data-theme="dark"] {
+  color-scheme: dark;
+  --accent: #60cdff;
+  --accent-text: #003a5e;
+  --accent-subtle: rgba(96, 205, 255, 0.12);
+  --text: #ffffff;
+  --text-2: #a0a0a0;
+  --text-3: #6b6b6b;
   --bg: #202020;
   --card: #2c2c2c;
   --card-hover: #333333;
+  --card-pressed: #3d3d3d;
+  --subtle: rgba(255, 255, 255, 0.06);
   --border: #3d3d3d;
   --border-strong: #4a4a4a;
-  --text: #ffffff;
-  --text-2: #a0a0a0;
-  --accent: #4cc2ff;
-  --accent-hover: #68cdff;
-  --accent-text: #00131f;
   --danger: #ff6b6b;
-  --shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  --warning: #e8a33d;
+  --success: #3fb950;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 16px rgba(0, 0, 0, 0.3);
+  --shadow-dialog: 0 8px 32px rgba(0, 0, 0, 0.55);
+}
+
+/* 跟随系统主题色（WebView2 / Chromium 122+ 支持 AccentColor 系统色） */
+@supports (color: AccentColor) {
+  :root {
+    --accent: AccentColor;
+    --accent-text: AccentColorText;
+    --accent-subtle: color-mix(in srgb, AccentColor 12%, transparent);
+  }
+  :root[data-theme="dark"] {
+    --accent-subtle: color-mix(in srgb, AccentColor 14%, transparent);
+  }
+}
+
+/* Mica 背景跟随系统主题；不一致时使用不透明表面，避免颜色透底 */
+@media (prefers-color-scheme: light) {
+  html[data-mica][data-theme="light"] {
+    --bg: transparent;
+    --card: rgba(255, 255, 255, 0.72);
+    --card-hover: rgba(255, 255, 255, 0.88);
+    --card-pressed: rgba(255, 255, 255, 1);
+    --subtle: rgba(0, 0, 0, 0.05);
+    --border: rgba(0, 0, 0, 0.08);
+    --border-strong: rgba(0, 0, 0, 0.16);
+  }
+}
+@media (prefers-color-scheme: dark) {
+  html[data-mica][data-theme="dark"] {
+    --bg: transparent;
+    --card: rgba(44, 44, 44, 0.72);
+    --card-hover: rgba(44, 44, 44, 0.88);
+    --card-pressed: rgba(44, 44, 44, 1);
+    --subtle: rgba(255, 255, 255, 0.06);
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+  }
 }
 
 * {
@@ -2190,17 +2364,23 @@ body {
   border-radius: var(--radius);
   background: var(--card);
   padding: 12px 14px;
-  cursor: pointer;
+  cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
   transition:
     border-color 0.15s,
     background 0.15s;
   box-shadow: var(--shadow);
 }
-.plan-card[draggable="true"] {
-  cursor: grab;
+.plan-card:active {
+  cursor: grabbing;
 }
 .plan-card.dragging {
-  opacity: 0.48;
+  opacity: 0.4;
+}
+.plan-card.drop-over {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
 }
 .plan-card:hover {
   background: var(--card-hover);
@@ -2585,8 +2765,9 @@ select.input {
   color: var(--accent-text);
 }
 .btn.primary:hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background: var(--accent);
+  border-color: var(--accent);
+  filter: brightness(1.07) saturate(1.08);
 }
 .btn.ghost {
   border-color: transparent;
@@ -2754,7 +2935,142 @@ select.input {
   background: var(--border-strong);
   border-radius: 4px;
 }
-::-webkit-scrollbar-track {
-  background: transparent;
+/* ============ WinUI 3 微交互与聚焦 ============ */
+
+/* 控件统一圆角（WinUI 3 控件 4px） */
+.lang-btn,
+.icon-btn,
+.input,
+.kbd-btn,
+.btn,
+.seg,
+.hdr-badge {
+  border-radius: var(--radius-control);
+}
+
+/* 键盘可达性：焦点环 */
+.btn:focus-visible,
+.lang-btn:focus-visible,
+.icon-btn:focus-visible,
+.input:focus-visible,
+.kbd-btn:focus-visible,
+.seg-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.switch input:focus-visible + .track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 按下（Pressed）微反馈 */
+.btn,
+.lang-btn,
+.icon-btn,
+.kbd-btn,
+.seg-item {
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease),
+    filter var(--dur-fast) var(--ease);
+}
+.btn:active,
+.lang-btn:active,
+.icon-btn:active,
+.kbd-btn:active,
+.seg-item:active {
+  transform: translateY(1px) scale(0.98);
+}
+.btn.primary:hover {
+  filter: brightness(1.07) saturate(1.08);
+}
+.btn.primary:active {
+  filter: brightness(0.92);
+}
+.btn.danger-fill:hover {
+  filter: brightness(1.08);
+}
+.btn.danger-fill:active {
+  filter: brightness(0.88);
+}
+
+/* 卡片悬停提升 + 选中强调 */
+.plan-card {
+  transition:
+    border-color var(--dur) var(--ease),
+    background var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease),
+    transform var(--dur) var(--ease);
+}
+.plan-card:hover {
+  box-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.08),
+    0 8px 24px rgba(0, 0, 0, 0.1);
+  transform: translateY(-1px);
+}
+.plan-card.active {
+  background: var(--accent-subtle);
+}
+
+/* 开关：WinUI 风格拇指按下变宽 + 平滑过渡 */
+.switch .track {
+  transition:
+    background var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+.switch .thumb {
+  transition:
+    all var(--dur) var(--ease);
+}
+.switch:active .thumb {
+  width: 14px;
+}
+
+/* 输入框悬停 */
+.input:hover:not(:focus) {
+  border-color: var(--text-3);
+}
+
+/* 弹窗：Acrylic 遮罩 + 对话框阴影 */
+.modal-mask {
+  background: rgba(0, 0, 0, 0.32);
+  backdrop-filter: blur(6px);
+}
+.modal {
+  border-radius: var(--radius-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-dialog);
+}
+
+/* Toast 圆角 */
+.toast {
+  border-radius: var(--radius-surface);
+}
+
+/* 滚动条 */
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-3);
+}
+
+/* 拖拽幽灵：跟随鼠标的方案缩略框 */
+.drag-ghost {
+  position: fixed;
+  pointer-events: none;
+  z-index: 1000;
+  transform: translate(-50%, -50%);
+  padding: 8px 14px;
+  max-width: 260px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-surface);
+  box-shadow: var(--shadow-dialog);
 }
 </style>

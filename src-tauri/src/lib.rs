@@ -439,6 +439,18 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+/// 判断是否为 Windows 11（build >= 22000），用于决定是否启用 Mica 材质
+#[tauri::command]
+fn is_windows_11() -> bool {
+    windows_registry::LOCAL_MACHINE
+        .open("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+        .ok()
+        .and_then(|key| key.get_string("CurrentBuildNumber").ok())
+        .and_then(|build| build.trim().parse::<u32>().ok())
+        .map(|build| build >= 22000)
+        .unwrap_or(false)
+}
+
 // ---- 方案托管：托盘菜单 + 自定义全局快捷键 ----
 
 use std::collections::HashSet;
@@ -825,7 +837,8 @@ pub fn run() {
             apply_mode,
             set_hdr,
             sync_plans,
-            quit_app
+            quit_app,
+            is_windows_11
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
